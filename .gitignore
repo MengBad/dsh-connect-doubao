@@ -1,0 +1,13 @@
+node_modules/
+*.dpapi
+.secrets
+.doubao-vault/
+.doubao-diagnostics/
+*.log
+*_probe*
+
+.env
+.env.*
+coverage/
+*.tmp
+*.tsbuildinfo
