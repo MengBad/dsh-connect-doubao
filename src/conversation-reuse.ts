@@ -75,9 +75,15 @@ function hasAssistant(messages: ReusableMessage[]): boolean {
 
 /**
  * Stable conversation key. Cold start (no assistant) => `{ key: 'empty' }`.
- * Otherwise sha256(model + settled history), first 32 hex chars.
+ * Otherwise sha256(model + settled history + optional context fingerprint),
+ * first 32 hex chars. Omitting `contextFingerprint` preserves the legacy hash
+ * so existing persisted keys keep working.
  */
-export function conversationKey(messages: ReusableMessage[], modelFingerprint: string): ConversationKey {
+export function conversationKey(
+  messages: ReusableMessage[],
+  modelFingerprint: string,
+  contextFingerprint?: string,
+): ConversationKey {
   if (!hasAssistant(messages)) return { key: 'empty', prefixCount: 0 }
   const prefix = settledPrefix(messages)
   const history = prefix.map((message) => [
@@ -85,7 +91,14 @@ export function conversationKey(messages: ReusableMessage[], modelFingerprint: s
     typeof message?.content === 'string' ? message.content : JSON.stringify(message?.content ?? ''),
     Array.isArray(message?.tool_calls) ? message.tool_calls.length : 0,
   ])
-  const digest = sha256(JSON.stringify({ model: String(modelFingerprint ?? ''), history })).slice(0, 32)
+  const context = contextFingerprint === undefined || contextFingerprint === ''
+    ? undefined
+    : String(contextFingerprint)
+  const digest = sha256(JSON.stringify({
+    model: String(modelFingerprint ?? ''),
+    history,
+    ...(context !== undefined ? { context } : {}),
+  })).slice(0, 32)
   return { key: digest, prefixCount: prefix.length }
 }
 

@@ -1,8 +1,16 @@
 import { describe, expect, it, vi } from 'vitest'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { run, main, safeMessage, DOUBAO_VAULT_DIRNAME, type DoubaoBinDeps } from '../src/bin'
+import {
+  run,
+  main,
+  safeMessage,
+  DOUBAO_ROUTE_PATHS,
+  DOUBAO_VAULT_DIRNAME,
+  DOUBAO_DIAGNOSTICS_DIRNAME,
+  type DoubaoBinDeps,
+} from '../src/bin'
 
 /** Silence stdout/stderr while capturing what was written. */
 function capture(): { out: string[]; err: string[]; restore: () => void } {
@@ -23,7 +31,7 @@ function capture(): { out: string[]; err: string[]; restore: () => void } {
 const doctorReport = {
   schemaVersion: 1,
   package: 'dsh-connect-doubao',
-  version: '1.0.0',
+  version: '2.0.0',
   installed: true,
   vault: { path: '/vault', present: true },
   credentials: { complete: true, count: 2 },
@@ -59,7 +67,7 @@ describe('safeMessage', () => {
 
 describe('main compatibility shim', () => {
   it('still answers the version and plugin id', () => {
-    expect(main(['--version'])).toBe('1.0.0')
+    expect(main(['--version'])).toBe('2.0.0')
     expect(main([])).toBe('dsh-connect-doubao')
   })
 })
@@ -179,6 +187,101 @@ describe('run', () => {
       logout.restore()
       expect(logoutCode).toBe(0)
       expect(logout.out.join('')).toContain(`would remove ${expected}`)
+    } finally {
+      if (previous === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = previous
+      await rm(temp, { recursive: true, force: true })
+    }
+  })
+
+  it('doctor reports all 14 configured routes including the three write routes', async () => {
+    const previous = process.env.DSH_HOME
+    const temp = await mkdtemp(join(tmpdir(), 'doubao-bin-routes-'))
+    process.env.DSH_HOME = temp
+    try {
+      const c = capture()
+      const code = await run(['doctor', '--json'])
+      c.restore()
+      expect(code).toBe(0)
+      const doc = JSON.parse(c.out.join(''))
+      expect(doc.routes).toHaveLength(14)
+      expect(doc.routes).toEqual(DOUBAO_ROUTE_PATHS)
+      expect(doc.routes).toEqual(expect.arrayContaining([
+        '/plugins/dsh-connect-doubao/checkin/launch',
+        '/plugins/dsh-connect-doubao/verify/open',
+        '/plugins/dsh-connect-doubao/auth/cookie',
+      ]))
+    } finally {
+      if (previous === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = previous
+      await rm(temp, { recursive: true, force: true })
+    }
+  })
+
+  it('diagnostics reports 暂无诊断记录 for a missing or empty directory', async () => {
+    const previous = process.env.DSH_HOME
+    const temp = await mkdtemp(join(tmpdir(), 'doubao-bin-diag-empty-'))
+    process.env.DSH_HOME = temp
+    try {
+      const missing = capture()
+      const missingCode = await run(['diagnostics'])
+      missing.restore()
+      expect(missingCode).toBe(0)
+      expect(missing.out.join('')).toContain('暂无诊断记录')
+
+      await mkdir(join(temp, DOUBAO_DIAGNOSTICS_DIRNAME), { recursive: true })
+      const empty = capture()
+      const emptyCode = await run(['diagnostics', '--json'])
+      empty.restore()
+      expect(emptyCode).toBe(0)
+      const doc = JSON.parse(empty.out.join(''))
+      expect(doc.present).toBe(true)
+      expect(doc.entries).toEqual([])
+      expect(doc.hints).toContain('暂无诊断记录')
+    } finally {
+      if (previous === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = previous
+      await rm(temp, { recursive: true, force: true })
+    }
+  })
+
+  it('diagnostics lists recent files with mtime and size without content leakage', async () => {
+    const previous = process.env.DSH_HOME
+    const temp = await mkdtemp(join(tmpdir(), 'doubao-bin-diag-files-'))
+    const dir = join(temp, DOUBAO_DIAGNOSTICS_DIRNAME)
+    await mkdir(dir, { recursive: true })
+    const older = join(dir, 'diag-2026-01-01T00-00-00-000Z-aaaa.json')
+    const newer = join(dir, 'diag-2026-01-02T00-00-00-000Z-bbbb.json')
+    await writeFile(older, '{"token":"SECRET_OLD"}')
+    await writeFile(newer, '{"token":"SECRET_NEW"}')
+    const oldTime = new Date('2026-01-01T00:00:00Z')
+    const newTime = new Date('2026-01-02T00:00:00Z')
+    await utimes(older, oldTime, oldTime)
+    await utimes(newer, newTime, newTime)
+    process.env.DSH_HOME = temp
+    try {
+      const jsonCapture = capture()
+      const jsonCode = await run(['diagnostics', '--json'])
+      jsonCapture.restore()
+      expect(jsonCode).toBe(0)
+      const doc = JSON.parse(jsonCapture.out.join(''))
+      expect(doc.present).toBe(true)
+      expect(doc.entries).toHaveLength(2)
+      expect(doc.entries.map((entry: { name: string }) => entry.name)).toEqual([
+        'diag-2026-01-02T00-00-00-000Z-bbbb.json',
+        'diag-2026-01-01T00-00-00-000Z-aaaa.json',
+      ])
+      expect(doc.entries[0].mtimeMs).toBeGreaterThan(doc.entries[1].mtimeMs)
+      expect(doc.entries[0].size).toBeGreaterThan(0)
+      expect(jsonCapture.out.join('')).not.toContain('SECRET_NEW')
+      expect(jsonCapture.out.join('')).not.toContain('SECRET_OLD')
+
+      const textCapture = capture()
+      const textCode = await run(['diagnostics'])
+      textCapture.restore()
+      expect(textCode).toBe(0)
+      expect(textCapture.out.join('')).toContain('diag-2026-01-02T00-00-00-000Z-bbbb.json')
+      expect(textCapture.out.join('')).toContain(' B')
     } finally {
       if (previous === undefined) delete process.env.DSH_HOME
       else process.env.DSH_HOME = previous

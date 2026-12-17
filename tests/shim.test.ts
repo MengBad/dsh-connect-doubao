@@ -106,6 +106,17 @@ describe('DoubaoSseWriter', () => {
     }
   }
 
+  function frameObjects(writes: string[]): Array<Record<string, any>> {
+    return writes.join('').split('\n\n')
+      .map((event) => event.trim())
+      .filter((event) => event.startsWith('data: ') && event !== 'data: [DONE]')
+      .map((event) => JSON.parse(event.slice(6)) as Record<string, any>)
+  }
+
+  function deltaLine(delta: Record<string, unknown>, finishReason?: string): string {
+    return JSON.stringify({ choices: [{ delta, ...(finishReason === undefined ? {} : { finish_reason: finishReason }) }] })
+  }
+
   it('emits role head, content, finish, usage and DONE', async () => {
     const { res, writes } = fakeRes()
     const writer = new DoubaoSseWriter({ res, model: 'doubao-pro' })
@@ -146,6 +157,81 @@ describe('DoubaoSseWriter', () => {
     })
     writer.writeHead()
     expect(writes.join('')).toContain('[dsh-connect-doubao] 「账号A」被限流')
+  })
+
+  it('recovers trailing JSON tool_calls after Chinese prose was already streamed', async () => {
+    const { res, writes } = fakeRes()
+    const writer = new DoubaoSseWriter({
+      res,
+      model: 'doubao-pro',
+      structured: true,
+      toolsEnabled: true,
+      allowedToolNames: ['read_file'],
+    })
+    writer.writeHead()
+    await writer.consume(sseBody([
+      deltaLine({ content: '我先读取一下配置文件：' }),
+      deltaLine({ content: '{"content":"","tool_calls":[{"name":"read_file","arguments":{"path":"a.log"}}]}' }),
+      deltaLine({}, 'stop'),
+    ]))
+    writer.finish()
+    const joined = writes.join('')
+    expect(joined).toContain('我先读取一下配置文件：')
+    expect(joined).toContain('"name":"read_file"')
+    expect(joined).toContain('"finish_reason":"tool_calls"')
+    expect(joined).not.toContain('"finish_reason":"stop"')
+    const frames = frameObjects(writes)
+    const calls = frames.flatMap((frame) => frame.choices?.[0]?.delta?.tool_calls ?? [])
+    expect(calls).toHaveLength(1)
+    expect(calls[0].function.name).toBe('read_file')
+    expect(calls[0].index).toBe(0)
+  })
+
+  it('recovers a trailing <<<DSH_TOOL_CALL>>> block after prose streamed', async () => {
+    const { res, writes } = fakeRes()
+    const writer = new DoubaoSseWriter({
+      res,
+      model: 'doubao-pro',
+      structured: true,
+      toolsEnabled: true,
+      allowedToolNames: ['read_file'],
+    })
+    writer.writeHead()
+    await writer.consume(sseBody([
+      deltaLine({ content: '先说明一下，然后执行：' }),
+      deltaLine({ content: '<<<DSH_TOOL_CALL>>>{"name":"read_file","arguments":{"path":"b.log"}}<<<END_DSH_TOOL_CALL>>>' }),
+      deltaLine({}, 'stop'),
+    ]))
+    writer.finish()
+    const frames = frameObjects(writes)
+    const calls = frames.flatMap((frame) => frame.choices?.[0]?.delta?.tool_calls ?? [])
+    expect(calls).toHaveLength(1)
+    expect(calls[0].function.name).toBe('read_file')
+    expect(calls[0].function.arguments).toBe('{"path":"b.log"}')
+    expect(frames.at(-2)?.choices?.[0]?.finish_reason).toBe('tool_calls')
+  })
+
+  it('does not recover a trailing JSON block whose tool name is not in the allowlist', async () => {
+    const { res, writes } = fakeRes()
+    const writer = new DoubaoSseWriter({
+      res,
+      model: 'doubao-pro',
+      structured: true,
+      toolsEnabled: true,
+      allowedToolNames: ['read_file'],
+    })
+    writer.writeHead()
+    await writer.consume(sseBody([
+      deltaLine({ content: '这里只是示例说明：' }),
+      deltaLine({ content: '{"content":"","tool_calls":[{"name":"not_declared_tool","arguments":{}}]}' }),
+      deltaLine({}, 'stop'),
+    ]))
+    writer.finish()
+    const frames = frameObjects(writes)
+    const calls = frames.flatMap((frame) => frame.choices?.[0]?.delta?.tool_calls ?? [])
+    expect(calls).toHaveLength(0)
+    const finish = frames.find((frame) => frame.choices?.[0]?.finish_reason !== null)
+    expect(finish?.choices[0].finish_reason).toBe('stop')
   })
 })
 

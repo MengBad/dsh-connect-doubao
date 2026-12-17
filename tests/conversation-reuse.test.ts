@@ -90,6 +90,30 @@ describe('settledPrefix / conversationKey', () => {
     const withoutTool = conversationKey([msg('user', 'U1'), msg('assistant', 'A1'), msg('user', 'U2')], 'model-A')
     expect(withTool.key).not.toBe(withoutTool.key)
   })
+
+  it('contextFingerprint (tools or system changes) changes the key and prevents mismatched reuse', () => {
+    const turn1Persist = [msg('user', 'U1'), msg('assistant', 'A1')]
+    const turn2Query = [msg('user', 'U1'), msg('assistant', 'A1'), msg('user', 'U2')]
+
+    const withoutCtx = conversationKey(turn2Query, 'model-A')
+    const undefCtx = conversationKey(turn2Query, 'model-A', undefined)
+    expect(undefCtx.key).toBe(withoutCtx.key)
+
+    const ctxA = 'tools:read,write|sys:be concise'
+    const ctxMoreTools = 'tools:bash,read,write|sys:be concise'
+    const ctxNewSystem = 'tools:read,write|sys:be verbose'
+
+    const persistedA = conversationKey(turn1Persist, 'model-A', ctxA)
+    const hitA = conversationKey(turn2Query, 'model-A', ctxA)
+    const missTools = conversationKey(turn2Query, 'model-A', ctxMoreTools)
+    const missSystem = conversationKey(turn2Query, 'model-A', ctxNewSystem)
+
+    expect(hitA.key).toBe(persistedA.key)
+    expect(hitA.key).not.toBe(withoutCtx.key)
+    expect(missTools.key).not.toBe(persistedA.key)
+    expect(missSystem.key).not.toBe(persistedA.key)
+    expect(missTools.key).not.toBe(missSystem.key)
+  })
 })
 
 describe('estimateCachedTokens', () => {

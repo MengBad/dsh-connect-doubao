@@ -412,8 +412,23 @@ export function apply(ctx: CordisContext, config: any): void {
       const lease = leaseOf(accountKey)
       await lease.begin().catch(() => undefined)
       const fingerprint = request.model?.modelItemKey ?? request.model?.id ?? 'default'
+      const toolNames = Array.isArray(request.tools)
+        ? (request.tools as any[])
+          .map((tool) => String(tool?.function?.name ?? tool?.name ?? '').trim())
+          .filter(Boolean)
+          .sort()
+        : []
+      const systemTexts = (request.messages as any[])
+        .filter((m) => m?.role === 'system' || m?.role === 'developer')
+        .map((m) => (typeof m?.content === 'string' ? m.content : JSON.stringify(m?.content ?? '')))
+      const systemDigest = systemTexts.length > 0
+        ? createHash('sha256').update(systemTexts.join('\n')).digest('hex').slice(0, 16)
+        : ''
+      const contextFingerprint = toolNames.length > 0 || systemDigest
+        ? `tools:${toolNames.join(',')}|sys:${systemDigest}`
+        : undefined
       // Query key: derived from the settled prefix of THIS turn's messages.
-      const { key: queryKeyHex } = conversationKey(request.messages as any, fingerprint)
+      const { key: queryKeyHex } = conversationKey(request.messages as any, fingerprint, contextFingerprint)
       // Persist key: the key the NEXT turn will query. Settle this turn by
       // appending the assistant reply as a placeholder, so the stored key
       // equals conversationKey([..history, A, U]) on the following turn. Without
@@ -421,6 +436,7 @@ export function apply(ctx: CordisContext, config: any): void {
       const settleKey = conversationKey(
         [...(request.messages as any[]), { role: 'assistant', content: '' }],
         fingerprint,
+        contextFingerprint,
       )
       const reused = queryKeyHex !== 'empty'
         ? await registry.get(queryKeyHex).catch(() => undefined)
@@ -1070,6 +1086,10 @@ export function apply(ctx: CordisContext, config: any): void {
       const ids = Array.isArray(body.accountIds) ? body.accountIds : accountId ? [accountId] : undefined
       const rows = (await rankedMembers(current())).filter(r => !ids || ids.includes(r.account.accountId))
       return { members: rows.map((r) => ({ accountId: r.account.accountId, excludedBy: r.excludedBy })) }
+    },
+    clearCooldown: async (accountId) => {
+      const cleared = await poolStore.clearCooldown(accountId)
+      return { ok: true, cleared }
     },
     readSettings,
     mutateSettings,

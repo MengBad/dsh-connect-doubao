@@ -397,6 +397,11 @@ declare class AccountPoolStore {
   writeAll(probes: Record<string, DoubaoPoolProbeRecord>): Promise<void>;
   mergeProbe(record: DoubaoPoolProbeRecord): Promise<void>;
   remove(accountId: string): Promise<void>;
+  /**
+   * Clear cooldownUntilMs from one probe record (when accountId is given) or
+   * from every probe record. Returns how many records were actually changed.
+   */
+  clearCooldown(accountId?: string): Promise<number>;
   private persist;
 }
 /** Convenience free functions matching the module's public contract. */
@@ -455,6 +460,16 @@ declare const INERT_AUTH: {
 declare function doubaoModelInput(info: DoubaoModelInfo): string[];
 /** Display name with the upstream credit multiplier, as the selector renders it. */
 declare function doubaoDisplayName(info: DoubaoModelInfo): string;
+/** Badge rendered next to a model in the host model selector. */
+interface DoubaoModelBadge {
+  text: string | {
+    en: string;
+    zh: string;
+  };
+  tone: 'free' | 'promo';
+}
+/** Resolve a selector badge for free or promotional models. */
+declare function resolveDoubaoModelBadge(info: DoubaoModelInfo): DoubaoModelBadge | undefined;
 /** Map only the thinking levels the model actually advertises. */
 declare function doubaoThinkingLevelMap(info: DoubaoModelInfo): Record<string, string | null> | undefined;
 /** Build one pi-ai model descriptor pointing at the loopback shim. */
@@ -532,6 +547,7 @@ interface DoubaoAdapterHandle {
   adapter: AnyRecord;
   invalidate(): void;
   listModels(): AnyRecord[];
+  resolveModelBadge(modelId: string): DoubaoModelBadge | undefined;
 }
 /**
  * Assemble the adapter. Model descriptors are rebuilt on every read so the
@@ -1125,7 +1141,14 @@ declare class DoubaoUpstreamClient {
   private readonly onSetCookies?;
   /** accountId -> { value, at, inflight } for the launch handshake. */
   private readonly launchCache;
+  /** Per-account serial queue for connect + response headers. */
+  private readonly handshakeStates;
+  /** Last `/chat/completion` connect start per account (for DOUBAO_MIN_GAP_MS). */
+  private readonly lastChatConnectAt;
   constructor(options?: DoubaoUpstreamClientOptions);
+  private acquireAccountHandshake;
+  private releaseAccountHandshake;
+  private waitForHandshakeGap;
   /**
    * Resolve (and cache for 10 minutes) the real device context from the
    * per-account `/alice/user/launch` handshake. Concurrent callers for the
@@ -1499,6 +1522,8 @@ declare class DoubaoSseWriter {
   private pending;
   /** State machine for content streaming vs. tool-JSON buffering. */
   private decided;
+  /** Bounded tail of content already streamed, scanned again at finish() for trailing tool calls. */
+  private streamedTail;
   constructor(options: {
     res: ServerResponse;
     model: string;
@@ -1527,6 +1552,10 @@ declare class DoubaoSseWriter {
   /** Flush validated tool calls (drop fragments that never gained a name). */
   private flushToolCalls;
   private handleContent;
+  /** Keep only the most recent STREAMED_TAIL_LIMIT chars of streamed content. */
+  private appendStreamedTail;
+  /** Recover a tool-call block that arrived after prose already streamed. */
+  private recoverStreamedTail;
   private flushPending;
   /** Consume a raw SSE byte stream, splitting on blank lines. */
   consume(body: ReadableStream<Uint8Array> | null): Promise<void>;
@@ -1647,6 +1676,11 @@ interface DoubaoStatusDeps {
   tps?: (body: Record<string, unknown>) => Promise<unknown>;
   /** GET state; POST test/remove/activate. */
   pool?: (action: string, body: Record<string, unknown>) => Promise<unknown>;
+  /** Optional cooldown clearer for `POST /pool?action=clear-cooldown`. */
+  clearCooldown?: (accountId?: string) => Promise<{
+    ok: boolean;
+    cleared: number;
+  }>;
   /** Read current settings for `__save` GET. */
   readSettings?: () => Promise<unknown> | unknown;
   /** Write one allow-listed field for `__save` POST. */
@@ -1999,4 +2033,4 @@ declare const _default: {
   }>>, "plain">;
   asVolatile: typeof asVolatile;
 };
-export { ACCOUNT_ENDPOINT, AccountPoolStore, AccountPoolStoreOptions, BRIEF_LIST_ENDPOINT, BrowserLaunchResult, CATALOG_FAILURE_TTL_MS, CATALOG_SUCCESS_TTL_MS, CHAT_ENDPOINT, CORE_AUTH_COOKIES, CatalogOrigin, CatalogSingleFlight, CdpConnection, CdpWebSocket, Config, CooldownInput, CredentialCipher, DESKTOP_CLIENT_PARAMS, DESKTOP_REFERER, DESKTOP_USER_AGENT, DETAIL_ENDPOINT, DOUBAO_ACCOUNTS_REFRESH_PATH, DOUBAO_ACCOUNT_CREDITS_PATH, DOUBAO_BOT_ID, DOUBAO_CHAT_BODY_LIMIT_BYTES, DOUBAO_CONNECT_TIMEOUT_MS, DOUBAO_CONVERSATION_MODE, DOUBAO_CREDIT_HEADER, DOUBAO_DEFAULT_EFFORT, DOUBAO_EFFORT_LEVEL, DOUBAO_FAILOVER_GAP_MS, DOUBAO_FALLBACK_SYSTEM_PROMPT, DOUBAO_IMAGE_COOLDOWN_MS, DOUBAO_IMAGE_TOOL_NAME, DOUBAO_JSON_BODY_LIMIT, DOUBAO_MAX_CHARS, DOUBAO_MODELS_REFRESH_PATH, DOUBAO_MODEL_IDENTITY, DOUBAO_MULTIPLIERS_REFRESH_PATH, DOUBAO_MULTIPLIER_REFRESH_DEFAULT_HOURS, DOUBAO_MULTIPLIER_REFRESH_HOURS, DOUBAO_OAUTH_PATH, DOUBAO_OWNED_ROUTES, DOUBAO_POOL_PATH, DOUBAO_PROBE_BODY_LIMIT, DOUBAO_PROBE_PATH, DOUBAO_PROVIDER, DOUBAO_PROVIDER_DISPLAY_NAME, DOUBAO_REQUEST_BODY_LIMIT, DOUBAO_SAFE_CHARS, DOUBAO_SAVE_PATH, DOUBAO_SEARCH_PROVIDER_ID, DOUBAO_SEARCH_PROVIDER_TITLE, DOUBAO_SETTINGS_NS, DOUBAO_STREAM_IDLE_TIMEOUT_MS, DOUBAO_STREAM_READ_IDLE_MS, DOUBAO_TPS_PATH, DOUBAO_TRANSFER_BODY_LIMIT, DOUBAO_TRANSFER_PATH, DOUBAO_UPSTREAM_ORIGIN, DOUBAO_USAGE_PATH, DOUBAO_WRITE_HEADER, DoubaoAccountFailure, DoubaoAccountSummary, DoubaoAdapterCatalog, DoubaoAdapterDeps, DoubaoAdapterHandle, DoubaoAdapterRuntime, DoubaoAdapterShim, DoubaoBrowserFingerprint, DoubaoCatalog, DoubaoChatFailure, DoubaoChatMessage, DoubaoChatRequest, DoubaoChatResult, DoubaoChatSuccess, DoubaoCredential, DoubaoCredentialSource, DoubaoCredentialStore, DoubaoCredentialStoreOptions, DoubaoFrameStream, DoubaoImageCooldown, DoubaoImageToolDefinition, DoubaoImageToolDeps, DoubaoImageToolResult, DoubaoLaunchContext, DoubaoLocalProxy, DoubaoLocalProxyOptions, DoubaoModelInfo, DoubaoNotSignedInError, DoubaoPoolPreferences, DoubaoPoolProbeRecord, DoubaoQuotaCache, DoubaoQuotaSummary, DoubaoQuotaWindow, DoubaoQuotaWindowType, DoubaoRawFrame, DoubaoReasoning, DoubaoRequestIdentity, DoubaoSearchProviderDeps, DoubaoSearchRequest, DoubaoSearchResult, DoubaoSearchSource, DoubaoShim, DoubaoShimCatalog, DoubaoShimClient, DoubaoShimDeps, DoubaoShimLogger, DoubaoShimStore, DoubaoSseWriter, type DoubaoStatusContext, type DoubaoStatusDeps, DoubaoStreamChunk, DoubaoStreamEvent, DoubaoTokenUsage, DoubaoUpstreamClient, DoubaoUpstreamClientOptions, DoubaoUsageView, DoubaoVaultError, DoubaoVaultErrorCode, DoubaoWebSearchError, type DoubaoWebServer, DoubaoWebStatus, ExtractedToolResponse, FALLBACK_DOUBAO_MODELS, HOST_FOREIGN_API, INERT_AUTH, IgnoredSpan, JsonBodyTooLargeError, LAUNCH_CONTEXT_TTL_MS, LAUNCH_ENDPOINT, MULTIPLIER_REFRESH_BACKOFF_MS, MultiplierRefreshState, NO_COST, OAuthDependencies, OAuthPollResult, OAuthStartOptions, PLUGIN_ID, PoolMember, ProbeDeps, ProbeTarget, QUOTA_ENDPOINT, QUOTA_TTL_MS, REFUSES_OFF_MODEL_IDS, REQUEST_IMAGE_BUDGETS, REQUIRED_COOKIES, RankPoolInput, RankedMember, RequestBodyTooLargeError, RestorePlan, SettingsEntryLike, SettingsHostContext, THINKING_LEVELS, TOOL_CALL_CLOSE, TOOL_CALL_OPEN, TOOL_PROMPT_BUDGET, TRANSFER_BODY_LIMIT, TRANSFER_FORMAT, TRANSFER_VERSION, TakeoverDecision, ThinkingRepairOptions, ToolCall, ToolDefinitionLike, ToolPromptOptions, ToolRecoveryChunk, ToolRecoveryStream, TransferBundle, TransferMergeResult, TransferPreview, TransferRecord, UpstreamErrorKind, VAULT_ERROR_MESSAGES, WEB_FALLBACK_PARAMS, WRITABLE_FIELDS, adaptLegacyPiAiContext, alignAssistantIdentities, apply, applyTranscriptRepair, asVolatile, buildQueryUrl, buildRequestIdentity, buildToolSystemPrompt, cancelLogin, captureDoubaoTurnUsage, catalogFingerprint, chromiumExecutableCandidates, chromiumLaunchArgs, classifyUpstreamError, classifyWindowType, connectCdp, cookiesFromHeader, cooldownOf, createDoubaoAdapter, createDoubaoImageTool, createDoubaoSearchProvider, createDoubaoShim, createDoubaoShimHandler, createDpapiCipher, createFingerprintCapture, createInMemoryCipher, createOptionalLocalProxy, dedupeOverlap, dedupeTransferRecords, _default as default, defaultEffortFor, defaultPoolProbesPath, defaultVaultDir, deriveCatalog, doubaoAccountId, doubaoCreditRequestId, doubaoDisplayName, doubaoImageToolSchema, doubaoModelInput, doubaoThinkingLevelMap, effectiveImageIds, emptyMultiplierRefreshState, exportTransferBundle, extractToolCallsFromText, extractToolResponseFromText, failoverReasonText, fallbackModelsFor, foldModernContext, formatCookieHeader, hasCoreAuthCookies, hasLoginCookies, hostIsLoopback, hostMatchesListener, ignoredSpans, inject, isChallengeError, isFailoverWorthy, isMultiplierRefreshDue, json, jsonPrivate, launchLocalChromium, mergePoolProbe, mergeRoster, mergeTransferRecords, modelIdOfBody, multiplierRefreshFailed, multiplierRefreshHoursOf, multiplierRefreshIntervalMs, multiplierRefreshPaused, multiplierRefreshSucceeded, name, nearMissNameFor, nextMultiplierRefreshDelayMs, normalizeDoubaoMessages, normalizeQuotaSummary, oauthPoll, oauthStart, originIsLoopback, parseContextWindowUsage, parseCookieHeader, parseCookiePairs, parseDoubaoFrames, parseModelMenu, parseRawDoubaoFrames, parseRetryAfter, parseRouterData, parseRouterModels, parseSidGuardExpiry, parseTransferFile, pickFromRanked, prepareContext, previewTransferFile, providerRestoreDecision, providerRestorePlan, providerTakeoverDecision, rankPool, readJsonBodyCapped, readPoolProbes, recordDoubaoTurnUsage, recoverTools, refreshHoursOf, registerDoubaoStatusRoutes, repairedCatalog, resolveDoubaoEffort, resolveRoster, safeMessage, sanitizeFingerprintQuery, sessions, settingsNamespaceOf, testAllAccounts, toPiModel, unwrapVolatile, upstreamErrorKindOf, withCreditHeader, withEffectiveOff, withImageSelection, withLegacyContext, withLiveMultipliers, withinOneEdit, writePoolProbes };
+export { ACCOUNT_ENDPOINT, AccountPoolStore, AccountPoolStoreOptions, BRIEF_LIST_ENDPOINT, BrowserLaunchResult, CATALOG_FAILURE_TTL_MS, CATALOG_SUCCESS_TTL_MS, CHAT_ENDPOINT, CORE_AUTH_COOKIES, CatalogOrigin, CatalogSingleFlight, CdpConnection, CdpWebSocket, Config, CooldownInput, CredentialCipher, DESKTOP_CLIENT_PARAMS, DESKTOP_REFERER, DESKTOP_USER_AGENT, DETAIL_ENDPOINT, DOUBAO_ACCOUNTS_REFRESH_PATH, DOUBAO_ACCOUNT_CREDITS_PATH, DOUBAO_BOT_ID, DOUBAO_CHAT_BODY_LIMIT_BYTES, DOUBAO_CONNECT_TIMEOUT_MS, DOUBAO_CONVERSATION_MODE, DOUBAO_CREDIT_HEADER, DOUBAO_DEFAULT_EFFORT, DOUBAO_EFFORT_LEVEL, DOUBAO_FAILOVER_GAP_MS, DOUBAO_FALLBACK_SYSTEM_PROMPT, DOUBAO_IMAGE_COOLDOWN_MS, DOUBAO_IMAGE_TOOL_NAME, DOUBAO_JSON_BODY_LIMIT, DOUBAO_MAX_CHARS, DOUBAO_MODELS_REFRESH_PATH, DOUBAO_MODEL_IDENTITY, DOUBAO_MULTIPLIERS_REFRESH_PATH, DOUBAO_MULTIPLIER_REFRESH_DEFAULT_HOURS, DOUBAO_MULTIPLIER_REFRESH_HOURS, DOUBAO_OAUTH_PATH, DOUBAO_OWNED_ROUTES, DOUBAO_POOL_PATH, DOUBAO_PROBE_BODY_LIMIT, DOUBAO_PROBE_PATH, DOUBAO_PROVIDER, DOUBAO_PROVIDER_DISPLAY_NAME, DOUBAO_REQUEST_BODY_LIMIT, DOUBAO_SAFE_CHARS, DOUBAO_SAVE_PATH, DOUBAO_SEARCH_PROVIDER_ID, DOUBAO_SEARCH_PROVIDER_TITLE, DOUBAO_SETTINGS_NS, DOUBAO_STREAM_IDLE_TIMEOUT_MS, DOUBAO_STREAM_READ_IDLE_MS, DOUBAO_TPS_PATH, DOUBAO_TRANSFER_BODY_LIMIT, DOUBAO_TRANSFER_PATH, DOUBAO_UPSTREAM_ORIGIN, DOUBAO_USAGE_PATH, DOUBAO_WRITE_HEADER, DoubaoAccountFailure, DoubaoAccountSummary, DoubaoAdapterCatalog, DoubaoAdapterDeps, DoubaoAdapterHandle, DoubaoAdapterRuntime, DoubaoAdapterShim, DoubaoBrowserFingerprint, DoubaoCatalog, DoubaoChatFailure, DoubaoChatMessage, DoubaoChatRequest, DoubaoChatResult, DoubaoChatSuccess, DoubaoCredential, DoubaoCredentialSource, DoubaoCredentialStore, DoubaoCredentialStoreOptions, DoubaoFrameStream, DoubaoImageCooldown, DoubaoImageToolDefinition, DoubaoImageToolDeps, DoubaoImageToolResult, DoubaoLaunchContext, DoubaoLocalProxy, DoubaoLocalProxyOptions, DoubaoModelBadge, DoubaoModelInfo, DoubaoNotSignedInError, DoubaoPoolPreferences, DoubaoPoolProbeRecord, DoubaoQuotaCache, DoubaoQuotaSummary, DoubaoQuotaWindow, DoubaoQuotaWindowType, DoubaoRawFrame, DoubaoReasoning, DoubaoRequestIdentity, DoubaoSearchProviderDeps, DoubaoSearchRequest, DoubaoSearchResult, DoubaoSearchSource, DoubaoShim, DoubaoShimCatalog, DoubaoShimClient, DoubaoShimDeps, DoubaoShimLogger, DoubaoShimStore, DoubaoSseWriter, type DoubaoStatusContext, type DoubaoStatusDeps, DoubaoStreamChunk, DoubaoStreamEvent, DoubaoTokenUsage, DoubaoUpstreamClient, DoubaoUpstreamClientOptions, DoubaoUsageView, DoubaoVaultError, DoubaoVaultErrorCode, DoubaoWebSearchError, type DoubaoWebServer, DoubaoWebStatus, ExtractedToolResponse, FALLBACK_DOUBAO_MODELS, HOST_FOREIGN_API, INERT_AUTH, IgnoredSpan, JsonBodyTooLargeError, LAUNCH_CONTEXT_TTL_MS, LAUNCH_ENDPOINT, MULTIPLIER_REFRESH_BACKOFF_MS, MultiplierRefreshState, NO_COST, OAuthDependencies, OAuthPollResult, OAuthStartOptions, PLUGIN_ID, PoolMember, ProbeDeps, ProbeTarget, QUOTA_ENDPOINT, QUOTA_TTL_MS, REFUSES_OFF_MODEL_IDS, REQUEST_IMAGE_BUDGETS, REQUIRED_COOKIES, RankPoolInput, RankedMember, RequestBodyTooLargeError, RestorePlan, SettingsEntryLike, SettingsHostContext, THINKING_LEVELS, TOOL_CALL_CLOSE, TOOL_CALL_OPEN, TOOL_PROMPT_BUDGET, TRANSFER_BODY_LIMIT, TRANSFER_FORMAT, TRANSFER_VERSION, TakeoverDecision, ThinkingRepairOptions, ToolCall, ToolDefinitionLike, ToolPromptOptions, ToolRecoveryChunk, ToolRecoveryStream, TransferBundle, TransferMergeResult, TransferPreview, TransferRecord, UpstreamErrorKind, VAULT_ERROR_MESSAGES, WEB_FALLBACK_PARAMS, WRITABLE_FIELDS, adaptLegacyPiAiContext, alignAssistantIdentities, apply, applyTranscriptRepair, asVolatile, buildQueryUrl, buildRequestIdentity, buildToolSystemPrompt, cancelLogin, captureDoubaoTurnUsage, catalogFingerprint, chromiumExecutableCandidates, chromiumLaunchArgs, classifyUpstreamError, classifyWindowType, connectCdp, cookiesFromHeader, cooldownOf, createDoubaoAdapter, createDoubaoImageTool, createDoubaoSearchProvider, createDoubaoShim, createDoubaoShimHandler, createDpapiCipher, createFingerprintCapture, createInMemoryCipher, createOptionalLocalProxy, dedupeOverlap, dedupeTransferRecords, _default as default, defaultEffortFor, defaultPoolProbesPath, defaultVaultDir, deriveCatalog, doubaoAccountId, doubaoCreditRequestId, doubaoDisplayName, doubaoImageToolSchema, doubaoModelInput, doubaoThinkingLevelMap, effectiveImageIds, emptyMultiplierRefreshState, exportTransferBundle, extractToolCallsFromText, extractToolResponseFromText, failoverReasonText, fallbackModelsFor, foldModernContext, formatCookieHeader, hasCoreAuthCookies, hasLoginCookies, hostIsLoopback, hostMatchesListener, ignoredSpans, inject, isChallengeError, isFailoverWorthy, isMultiplierRefreshDue, json, jsonPrivate, launchLocalChromium, mergePoolProbe, mergeRoster, mergeTransferRecords, modelIdOfBody, multiplierRefreshFailed, multiplierRefreshHoursOf, multiplierRefreshIntervalMs, multiplierRefreshPaused, multiplierRefreshSucceeded, name, nearMissNameFor, nextMultiplierRefreshDelayMs, normalizeDoubaoMessages, normalizeQuotaSummary, oauthPoll, oauthStart, originIsLoopback, parseContextWindowUsage, parseCookieHeader, parseCookiePairs, parseDoubaoFrames, parseModelMenu, parseRawDoubaoFrames, parseRetryAfter, parseRouterData, parseRouterModels, parseSidGuardExpiry, parseTransferFile, pickFromRanked, prepareContext, previewTransferFile, providerRestoreDecision, providerRestorePlan, providerTakeoverDecision, rankPool, readJsonBodyCapped, readPoolProbes, recordDoubaoTurnUsage, recoverTools, refreshHoursOf, registerDoubaoStatusRoutes, repairedCatalog, resolveDoubaoEffort, resolveDoubaoModelBadge, resolveRoster, safeMessage, sanitizeFingerprintQuery, sessions, settingsNamespaceOf, testAllAccounts, toPiModel, unwrapVolatile, upstreamErrorKindOf, withCreditHeader, withEffectiveOff, withImageSelection, withLegacyContext, withLiveMultipliers, withinOneEdit, writePoolProbes };

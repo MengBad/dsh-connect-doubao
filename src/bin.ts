@@ -14,7 +14,7 @@
  */
 
 import { realpathSync } from 'node:fs'
-import { stat, rm } from 'node:fs/promises'
+import { readdir, stat, rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -24,6 +24,8 @@ import { PLUGIN_ID } from './constants'
 export const JSON_SCHEMA_VERSION = 1
 /** Directory this plugin owns. `logout` never deletes anything outside it. */
 export const DOUBAO_VAULT_DIRNAME = '.doubao-vault'
+/** Directory where redacted diagnostics are stored. */
+export const DOUBAO_DIAGNOSTICS_DIRNAME = '.doubao-diagnostics'
 
 export interface DoctorReport {
   schemaVersion: number
@@ -54,12 +56,29 @@ export interface LogoutReport {
   removed: string[]
 }
 
+export interface DiagnosticFileEntry {
+  name: string
+  mtimeMs: number
+  size: number
+}
+
+export interface DiagnosticsReport {
+  schemaVersion: number
+  package: string
+  directory: string
+  present: boolean
+  entries: DiagnosticFileEntry[]
+  hints: string[]
+}
+
 /** All IO this CLI performs, injectable so tests need no real vault. */
 export interface DoubaoBinDeps {
   vaultDir?: string
+  diagnosticsDir?: string
   doctor?: () => Promise<DoctorReport>
   status?: () => Promise<StatusReport>
   logout?: (confirm: boolean) => Promise<LogoutReport>
+  diagnostics?: () => Promise<DiagnosticsReport>
 }
 
 /** Route paths reported by `doctor` as configured on the Host. */
@@ -75,6 +94,9 @@ export const DOUBAO_ROUTE_PATHS = [
   '/plugins/dsh-connect-doubao/__save',
   '/plugins/dsh-connect-doubao/oauth',
   '/plugins/dsh-connect-doubao/transfer',
+  '/plugins/dsh-connect-doubao/checkin/launch',
+  '/plugins/dsh-connect-doubao/verify/open',
+  '/plugins/dsh-connect-doubao/auth/cookie',
 ]
 
 /** Redact token-like strings from an unexpected diagnostic message. */
@@ -135,7 +157,7 @@ function defaultDeps(vaultDir: string): Required<Pick<DoubaoBinDeps, 'doctor' | 
       return {
         schemaVersion: JSON_SCHEMA_VERSION,
         package: PLUGIN_ID,
-        version: '1.0.0',
+        version: '2.0.0',
         installed: true,
         vault: { path: vaultDir, present: vaultPresent },
         credentials: { complete: vaultPresent && accountCount > 0, count: accountCount },
@@ -183,12 +205,13 @@ function defaultDeps(vaultDir: string): Required<Pick<DoubaoBinDeps, 'doctor' | 
 
 function printHelp(): void {
   process.stdout.write([
-    `Usage: ${PLUGIN_ID} <doctor|status|logout> [--json] [--confirm]`,
+    `Usage: ${PLUGIN_ID} <doctor|status|logout|diagnostics> [--json] [--confirm]`,
     '',
-    '  doctor    secret-free vault / credential / account / route diagnostics (no inference, no credit)',
-    '  status    sign-in state and account summary',
-    '  logout    dry-run by default; --confirm removes only this plugin\'s .doubao-vault/',
-    '  --json    emit one secret-free JSON document (doctor/status only)',
+    '  doctor       secret-free vault / credential / account / route diagnostics (no inference, no credit)',
+    '  status       sign-in state and account summary',
+    '  diagnostics  list recent redacted diagnostic files (read-only)',
+    '  logout       dry-run by default; --confirm removes only this plugin\'s .doubao-vault/',
+    '  --json       emit one secret-free JSON document (doctor/status/diagnostics only)',
     '',
   ].join('\n'))
 }
@@ -220,6 +243,54 @@ function formatStatus(report: StatusReport): string[] {
   ]
 }
 
+/** Read recent redacted diagnostic file metadata; never opens file contents. */
+export async function collectDiagnostics(directory: string): Promise<DiagnosticsReport> {
+  let names: string[]
+  try {
+    names = (await readdir(directory)).filter((name) => /^diag-.*\.json$/u.test(name))
+  } catch {
+    return {
+      schemaVersion: JSON_SCHEMA_VERSION,
+      package: PLUGIN_ID,
+      directory,
+      present: false,
+      entries: [],
+      hints: ['暂无诊断记录'],
+    }
+  }
+  const entries: DiagnosticFileEntry[] = []
+  for (const name of names) {
+    try {
+      const info = await stat(join(directory, name))
+      entries.push({ name, mtimeMs: info.mtimeMs, size: info.size })
+    } catch {
+      // A file that disappears between readdir and stat is simply skipped.
+    }
+  }
+  entries.sort((a, b) => b.mtimeMs - a.mtimeMs)
+  const recent = entries.slice(0, 20)
+  return {
+    schemaVersion: JSON_SCHEMA_VERSION,
+    package: PLUGIN_ID,
+    directory,
+    present: true,
+    entries: recent,
+    hints: recent.length > 0 ? [] : ['暂无诊断记录'],
+  }
+}
+
+function formatDiagnostics(report: DiagnosticsReport): string[] {
+  if (report.entries.length === 0) {
+    return [`Diagnostics: ${report.hints[0] ?? '暂无诊断记录'} (${report.directory})`, '']
+  }
+  return [
+    `Diagnostics: ${report.entries.length} recent file(s) (${report.directory})`,
+    ...report.entries.map((entry) =>
+      `${entry.name}  ${new Date(entry.mtimeMs).toISOString()}  ${entry.size} B`),
+    '',
+  ]
+}
+
 /** Execute one boot-free command. Returns the process exit code. */
 export async function run(argv: string[], deps: DoubaoBinDeps = {}): Promise<number> {
   if (argv.length === 0 || argv[0] === '--help' || argv[0] === '-h') {
@@ -227,8 +298,8 @@ export async function run(argv: string[], deps: DoubaoBinDeps = {}): Promise<num
     return 0
   }
   const [action, ...flags] = argv
-  if (action !== 'doctor' && action !== 'status' && action !== 'logout') {
-    process.stderr.write(`${PLUGIN_ID}: expected doctor, status, or logout; got ${JSON.stringify(action)}\n`)
+  if (action !== 'doctor' && action !== 'status' && action !== 'logout' && action !== 'diagnostics') {
+    process.stderr.write(`${PLUGIN_ID}: expected doctor, status, or logout, or diagnostics; got ${JSON.stringify(action)}\n`)
     return 1
   }
   const jsonOutput = flags.includes('--json')
@@ -247,6 +318,7 @@ export async function run(argv: string[], deps: DoubaoBinDeps = {}): Promise<num
     ? process.env.DSH_HOME
     : join(homedir(), '.dsh')
   const vaultDir = deps.vaultDir ?? join(dshHome, DOUBAO_VAULT_DIRNAME)
+  const diagnosticsDir = deps.diagnosticsDir ?? join(dshHome, DOUBAO_DIAGNOSTICS_DIRNAME)
   const resolved = { ...defaultDeps(vaultDir), ...deps }
   try {
     switch (action) {
@@ -271,6 +343,14 @@ export async function run(argv: string[], deps: DoubaoBinDeps = {}): Promise<num
           : `${PLUGIN_ID}: removed ${report.removed.length ? report.removed.join(', ') : 'nothing'} at ${report.target}; external files are untouched\n`)
         return 0
       }
+      case 'diagnostics': {
+        const report = deps.diagnostics !== undefined
+          ? await deps.diagnostics()
+          : await collectDiagnostics(diagnosticsDir)
+        if (jsonOutput) printJson(report)
+        else process.stdout.write(formatDiagnostics(report).join('\n'))
+        return 0
+      }
     }
   } catch (error) {
     process.stderr.write(`${PLUGIN_ID}: ${action} failed: ${safeMessage(error)}\n`)
@@ -283,7 +363,7 @@ export async function run(argv: string[], deps: DoubaoBinDeps = {}): Promise<num
  * informational forms are answered here; real commands go through `run`.
  */
 export function main(argv: string[] = []): string {
-  if (argv.includes('--version') || argv.includes('-v')) return '1.0.0'
+  if (argv.includes('--version') || argv.includes('-v')) return '2.0.0'
   if (argv.length === 0) return PLUGIN_ID
   return PLUGIN_ID
 }

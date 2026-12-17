@@ -129,6 +129,29 @@ try {
   })
   check('POST __save with write header → 200', saveWithHeader.status === 200, `status=${saveWithHeader.status}`)
 
+  const launchNoHeader = await request('/plugins/dsh-connect-doubao/checkin/launch', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+  })
+  check('POST checkin/launch without write header → 403', launchNoHeader.status === 403, `status=${launchNoHeader.status}`)
+
+  const verifyNoHeader = await request('/plugins/dsh-connect-doubao/verify/open', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+  })
+  check('POST verify/open without write header → 403', verifyNoHeader.status === 403, `status=${verifyNoHeader.status}`)
+
+  const cookieNoHeader = await request('/plugins/dsh-connect-doubao/auth/cookie', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ cookie: 'foo=bar' }),
+  })
+  check('POST auth/cookie without write header → 403', cookieNoHeader.status === 403, `status=${cookieNoHeader.status}`)
+
+  const cookieBad = await request('/plugins/dsh-connect-doubao/auth/cookie', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-dsh-doubao-write': '1' },
+    body: JSON.stringify({ cookie: 'foo=bar' }),
+  })
+  const cookieBadText = await cookieBad.text()
+  check('POST auth/cookie invalid Cookie → 400', cookieBad.status === 400 && !cookieBadText.includes('foo=bar'), `status=${cookieBad.status}`)
+
   const bundle = JSON.stringify({
     format: 'dsh-connect-doubao-transfer', version: 1, exportedAtMs: Date.now(),
     accounts: [{

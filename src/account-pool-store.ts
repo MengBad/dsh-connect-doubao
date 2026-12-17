@@ -71,6 +71,26 @@ export class AccountPoolStore {
     if (map.delete(accountId)) await this.persist(map)
   }
 
+  /**
+   * Clear cooldownUntilMs from one probe record (when accountId is given) or
+   * from every probe record. Returns how many records were actually changed.
+   */
+  async clearCooldown(accountId?: string): Promise<number> {
+    const map = await this.read()
+    let cleared = 0
+    const ids = accountId === undefined ? [...map.keys()] : [accountId]
+    for (const id of ids) {
+      const record = map.get(id)
+      if (record === undefined || record.cooldownUntilMs === undefined) continue
+      const updated = { ...record }
+      delete updated.cooldownUntilMs
+      map.set(id, updated)
+      cleared += 1
+    }
+    if (cleared > 0) await this.persist(map)
+    return cleared
+  }
+
   private async persist(map: Map<string, DoubaoPoolProbeRecord>): Promise<void> {
     const dir = dirname(this.path)
     await mkdir(dir, { recursive: true })

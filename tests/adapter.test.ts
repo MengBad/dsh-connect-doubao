@@ -4,6 +4,7 @@ import {
   INERT_AUTH,
   DOUBAO_MODEL_IDENTITY,
   toPiModel,
+  resolveDoubaoModelBadge,
   foldModernContext,
   adaptLegacyPiAiContext,
   alignAssistantIdentities,
@@ -216,5 +217,56 @@ describe('createDoubaoAdapter', () => {
     expect(handle.listModels()).toHaveLength(2)
     expect(() => handle.invalidate()).not.toThrow()
     expect(handle.adapter).toBeDefined()
+  })
+
+  it('exposes resolveModelBadge on the handle and forwards it to PiAiAdapter options', () => {
+    const freeModel: DoubaoModelInfo = { ...info, id: 'doubao-free', creditMultiplier: 0, rateLabel: '限时免费' }
+    const promoModel: DoubaoModelInfo = { ...info, id: 'doubao-promo', creditMultiplier: 0.5, rateLabel: '限时优惠' }
+    const handle = createDoubaoAdapter({
+      shim: { baseUrl: () => 'http://127.0.0.1:4321', token: () => 'secret' },
+      catalog: { current: () => [info, freeModel, promoModel] },
+      runtime: runtime(),
+    })
+    expect(handle.resolveModelBadge('doubao-free')).toEqual({ text: { zh: '限时免费', en: 'Free' }, tone: 'free' })
+    expect(handle.resolveModelBadge('doubao-promo')).toEqual({ text: { zh: '限时优惠', en: '限时优惠' }, tone: 'promo' })
+    expect(handle.resolveModelBadge('doubao-pro')).toBeUndefined()
+    expect(handle.resolveModelBadge('missing-model')).toBeUndefined()
+    const options = (handle.adapter as { options: Record<string, unknown> }).options
+    expect(typeof options.resolveModelBadge).toBe('function')
+    expect((options.resolveModelBadge as (id: string) => unknown)('doubao-free')).toEqual({
+      text: { zh: '限时免费', en: 'Free' },
+      tone: 'free',
+    })
+  })
+})
+
+describe('resolveDoubaoModelBadge', () => {
+  it('returns a free badge when creditMultiplier is 0 or rateLabel mentions 免费', () => {
+    expect(resolveDoubaoModelBadge({ ...info, creditMultiplier: 0, rateLabel: undefined })).toEqual({
+      text: { zh: '免费', en: 'Free' },
+      tone: 'free',
+    })
+    expect(resolveDoubaoModelBadge({ ...info, creditMultiplier: 0, rateLabel: '限免 · 免费' })).toEqual({
+      text: { zh: '限免 · 免费', en: 'Free' },
+      tone: 'free',
+    })
+    expect(resolveDoubaoModelBadge({ ...info, creditMultiplier: 1, rateLabel: '公测免费' })).toEqual({
+      text: { zh: '公测免费', en: 'Free' },
+      tone: 'free',
+    })
+  })
+
+  it('returns a promo badge when rateLabel mentions 限时, 优惠, or 新上线', () => {
+    for (const rateLabel of ['限时 5 折', '优惠价', '新上线']) {
+      expect(resolveDoubaoModelBadge({ ...info, creditMultiplier: 0.5, rateLabel })).toEqual({
+        text: { zh: rateLabel, en: rateLabel },
+        tone: 'promo',
+      })
+    }
+  })
+
+  it('returns undefined for regular models', () => {
+    expect(resolveDoubaoModelBadge(info)).toBeUndefined()
+    expect(resolveDoubaoModelBadge({ ...info, creditMultiplier: 1, rateLabel: 'x1.00' })).toBeUndefined()
   })
 })

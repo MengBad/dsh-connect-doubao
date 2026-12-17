@@ -38,6 +38,23 @@ export interface DoubaoCheckinView {
   desktopAvailable?: boolean
 }
 
+/** Per-account probe and cooldown diagnostics entry. */
+export interface DoubaoDiagProbeView {
+  cooldownUntilMs?: number
+  usable?: boolean
+  status?: number
+  kind?: string
+  message?: string
+  checkedAtMs?: number
+}
+
+/** Response shape for `POST /plugins/dsh-connect-doubao/pool?action=clear-cooldown`. */
+export interface DoubaoClearCooldownResult {
+  ok: boolean
+  cleared?: number
+  error?: string
+}
+
 export type {
   DoubaoAccountSummary,
   DoubaoBrowserFingerprint,

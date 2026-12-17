@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   type DoubaoUsageView,
+  type DoubaoClearCooldownResult,
+  type DoubaoDiagProbeView,
   DOUBAO_MULTIPLIERS_REFRESH_PATH,
   DOUBAO_MODELS_REFRESH_PATH,
+  DOUBAO_POOL_PATH,
   DOUBAO_PROBE_PATH,
   DOUBAO_SAVE_PATH,
   DOUBAO_TPS_PATH,
@@ -18,7 +21,7 @@ import { AccountPool, formatExpiry } from './AccountPool'
 import { modelLabelVerdictOf } from './ModelLabel'
 
 interface CardUsage extends DoubaoUsageView {
-  probes?: Record<string, { cooldownUntilMs?: number }>
+  probes?: Record<string, DoubaoDiagProbeView>
   models?: DoubaoModelInfo[]
   sidebarPanelEnabled?: boolean
   checkin?: DoubaoCheckinView
@@ -363,18 +366,97 @@ function CapabilitiesPanel({ t, settingsScope, setSidebarPanelWanted }: { t: T; 
   )
 }
 
-function DiagnosticsPanel({ t, settingsScope, usage, verdict }: { t: T; settingsScope?: SettingsScopeLike; usage?: CardUsage; verdict: ReturnType<typeof modelLabelVerdictOf> }) {
+function formatProbeFailure(probe: DoubaoDiagProbeView): string {
+  const parts: string[] = []
+  if (typeof probe.kind === 'string' && probe.kind.trim() !== '') parts.push(probe.kind.trim())
+  if (typeof probe.status === 'number' && probe.status > 0) parts.push(`HTTP ${probe.status}`)
+  if (typeof probe.message === 'string' && probe.message.trim() !== '') parts.push(probe.message.trim())
+  return parts.join(' · ')
+}
+
+export function DiagnosticsPanel({
+  t,
+  settingsScope,
+  usage,
+  verdict,
+  onRefresh,
+}: {
+  t: T
+  settingsScope?: SettingsScopeLike
+  usage?: CardUsage
+  verdict: ReturnType<typeof modelLabelVerdictOf>
+  onRefresh?: () => Promise<void> | void
+}) {
   const value = scopeValue(settingsScope)
+  const now = useNow(1_000)
+  const [clearing, setClearing] = useState(false)
+  const [clearNotice, setClearNotice] = useState('')
   const active = usage?.accounts?.find((account) => account.active || account.accountId === usage.activeAccountId)
   const probes = usage?.probes ?? {}
-  const cooling = Object.entries(probes).filter(([, probe]) => typeof probe?.cooldownUntilMs === 'number' && probe.cooldownUntilMs > Date.now())
+  const cooling = Object.entries(probes).filter(
+    (entry): entry is [string, DoubaoDiagProbeView & { cooldownUntilMs: number }] =>
+      typeof entry[1]?.cooldownUntilMs === 'number' && entry[1].cooldownUntilMs > now,
+  )
+
+  const clearCooldown = async () => {
+    setClearing(true)
+    setClearNotice('')
+    try {
+      const result = await fetchDoubaoJson<DoubaoClearCooldownResult>(
+        `${DOUBAO_POOL_PATH}?action=clear-cooldown`,
+        { method: 'POST', body: '{}' },
+      )
+      if (result.ok) {
+        await onRefresh?.()
+        setClearNotice(
+          typeof result.cleared === 'number'
+            ? `${t('diag.cooldownCleared')} (${result.cleared})`
+            : t('diag.cooldownCleared'),
+        )
+      } else {
+        setClearNotice(result.error || t('diag.cooldownClearFailed'))
+      }
+    } catch (error) {
+      setClearNotice(error instanceof Error ? error.message : t('diag.cooldownClearFailed'))
+    } finally {
+      setClearing(false)
+    }
+  }
 
   return (
     <div className="dsm-doubao-section">
       <h4>{t('diag.title')}</h4>
       <p className="dsm-doubao-hint">{t('diag.plugin')}: {value?.enabled === false ? 'off' : 'on'}</p>
       <p className="dsm-doubao-hint">{t('diag.activeAccount')}: {active ? `${active.nickname || active.uid} (${t(`accounts.source.${active.source}`)}, ${formatExpiry(active.expiresAtMs)})` : '-'}</p>
-      <p className="dsm-doubao-hint">{t('diag.cooldown')}: {cooling.length === 0 ? '-' : cooling.map(([id]) => id).join('; ')}</p>
+      <div className="dsm-doubao-list">
+        <div className="dsm-doubao-row-actions">
+          <span className="dsm-doubao-hint">
+            {t('diag.cooldown')}: {cooling.length === 0 ? '-' : ''}
+          </span>
+          {cooling.length > 0 ? (
+            <button
+              type="button"
+              className="dsm-doubao-btn dsm-doubao-btn-compact"
+              disabled={clearing}
+              onClick={() => { void clearCooldown() }}
+            >
+              {clearing ? t('diag.clearingCooldown') : t('diag.clearCooldown')}
+            </button>
+          ) : null}
+          {clearNotice ? <span className="dsm-doubao-hint">{clearNotice}</span> : null}
+        </div>
+        {cooling.map(([id, probe]) => {
+          const account = usage?.accounts?.find((a) => a.accountId === id)
+          const label = account?.nickname ? `${account.nickname} (${id})` : id
+          const failure = formatProbeFailure(probe)
+          return (
+            <p className="dsm-doubao-hint" key={id}>
+              {label}: {t('diag.cooldownRemaining')} {formatRemaining(probe.cooldownUntilMs - now, t)}
+              {failure ? ` · ${failure}` : ''}
+            </p>
+          )
+        })}
+      </div>
       <p className="dsm-doubao-hint">
         {t('diag.modelLabel')}: {verdict.verdict === 'registered' ? t('diag.modelLabelOk') : verdict.verdict === 'skipped' ? t('diag.modelLabelSkipped') : verdict.verdict === 'failed' ? `${t('diag.modelLabelFail')}: ${verdict.failure ?? ''}` : t('diag.modelLabelPending')}
         {verdict.slotKind ? ` (${verdict.slotKind}, ${verdict.seats ?? 0})` : ''}
@@ -465,7 +547,7 @@ export function DoubaoCard(props: DoubaoCardProps) {
         <CapabilitiesPanel t={t} settingsScope={settingsScope} setSidebarPanelWanted={setSidebarPanelWanted} />
       </div>
       <div className="dsm-doubao-panel" role="tabpanel" id="dsm-doubao-panel-diag" aria-labelledby="dsm-doubao-tab-diag" hidden={tab !== 'diag'}>
-        <DiagnosticsPanel t={t} settingsScope={settingsScope} usage={usage} verdict={verdict} />
+        <DiagnosticsPanel t={t} settingsScope={settingsScope} usage={usage} verdict={verdict} onRefresh={() => reload(true)} />
       </div>
     </div>
   )

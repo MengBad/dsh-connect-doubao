@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { resolveRequestUrl } from '../src/client/request-url'
 import { locales } from '../src/client/locales'
-import { DoubaoCard, QuotaSummary } from '../src/client/DoubaoCard'
+import { DiagnosticsPanel, DoubaoCard, QuotaSummary } from '../src/client/DoubaoCard'
 import { AccountPool, CookieImport, OAuthSignIn } from '../src/client/AccountPool'
 import { VerifyAccountButton } from '../src/client/AccountPool'
 import { ComposerCreditsGate, turnCreditsText } from '../src/client/ComposerCredits'
@@ -284,5 +284,48 @@ describe('rendered components', () => {
     expect(html).toContain('type="password"')
     expect(html).toContain('从浏览器开发者工具复制 Cookie 请求头粘贴到此处')
     expect(html).toContain('导入 Cookie')
+  })
+
+  it('renders cooldown countdown, failure summary, and clear-cooldown button in DiagnosticsPanel', () => {
+    const t = (key: string) => locales.zh[key as keyof typeof locales.zh] ?? key
+    const futureMs = Date.now() + 252_000
+    const html = renderToStaticMarkup(createElement(DiagnosticsPanel, {
+      t,
+      verdict: { verdict: 'registered' } as any,
+      usage: {
+        ...baseUsage,
+        accounts: [{ accountId: 'acct-cool', uid: 'u1', nickname: '测试号', source: 'web', active: true, issuedAtMs: 0 }],
+        probes: {
+          'acct-cool': {
+            cooldownUntilMs: futureMs,
+            kind: 'rate_limit',
+            status: 429,
+            message: 'too many requests',
+          },
+          'acct-expired': {
+            cooldownUntilMs: Date.now() - 10_000,
+            kind: 'rate_limit',
+          },
+        },
+      } as any,
+    }))
+    expect(html).toContain('acct-cool')
+    expect(html).toContain('测试号')
+    expect(html).toContain(locales.zh['diag.cooldownRemaining'])
+    expect(html).toContain('分')
+    expect(html).toContain('rate_limit')
+    expect(html).toContain('HTTP 429')
+    expect(html).toContain('too many requests')
+    expect(html).toContain(locales.zh['diag.clearCooldown'])
+    expect(html).toContain('dsm-doubao-btn-compact')
+    expect(html).not.toContain('acct-expired')
+
+    const idleHtml = renderToStaticMarkup(createElement(DiagnosticsPanel, {
+      t,
+      verdict: { verdict: 'registered' } as any,
+      usage: { ...baseUsage, probes: {} } as any,
+    }))
+    expect(idleHtml).not.toContain(locales.zh['diag.clearCooldown'])
+    expect(locales.en['diag.clearCooldown']).toBe('Clear cooldown')
   })
 })

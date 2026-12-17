@@ -659,3 +659,169 @@ describe('parseDoubaoFrames — token usage', () => {
     expect(usage.cachedTokens).toBe(100)
   })
 })
+
+describe('DoubaoUpstreamClient — 10052 vision block & per-account handshake queue (I1-A)', () => {
+  const client = new DoubaoUpstreamClient()
+
+  it('places block_type 10052 before 10000 with nested content.attachment_block.attachments', () => {
+    const attachment = {
+      type: 'image' as const,
+      identifier: 'img-1',
+      image: { uri: 'tos-cn-i-xxx/sample.png', width: 800, height: 600, format: 'png' },
+      upload_status: 2 as const,
+    }
+    const body = client.buildChatBody({
+      messages: [{ role: 'user', content: 'describe this image' }],
+      attachments: [attachment],
+    }) as Record<string, any>
+    const blocks = body.messages[0].content_block
+    expect(blocks).toHaveLength(2)
+    expect(blocks[0].block_type).toBe(10052)
+    expect(blocks[0].content).toEqual({
+      attachment_block: { attachments: [attachment] },
+      pc_event_block: '',
+    })
+    expect(blocks[0]).not.toHaveProperty('attachment_block')
+    expect(blocks[0].parent_id).toBe('')
+    expect(blocks[0].meta_info).toEqual([])
+    expect(blocks[0].extra_info).toEqual({})
+    expect(blocks[0].append_fields).toEqual([])
+    expect(blocks[1].block_type).toBe(10000)
+    expect(blocks[1].content.text_block.text).toBe('describe this image')
+  })
+
+  it('fills default vision instruction when attachments exist and text is blank', () => {
+    const attachment = {
+      type: 'image' as const,
+      identifier: 'img-2',
+      image: { uri: 'tos-cn-i-xxx/blank.jpg', width: 400, height: 300, format: 'jpeg' },
+      upload_status: 2 as const,
+    }
+    const body = client.buildChatBody({
+      messages: [{ role: 'user', content: '   ' }],
+      attachments: [attachment],
+    }) as Record<string, any>
+    const blocks = body.messages[0].content_block
+    expect(blocks).toHaveLength(2)
+    expect(blocks[0].block_type).toBe(10052)
+    expect(blocks[1].block_type).toBe(10000)
+    expect(blocks[1].content.text_block.text).toBe('请看这张图片并说明内容。')
+  })
+
+  it('serializes same-account handshakes while allowing concurrent stream reading', async () => {
+    const encoder = new TextEncoder()
+    let activeHandshakes = 0
+    let maxConcurrentHandshakes = 0
+    let completionCalls = 0
+
+    let resolveFirstHandshake!: () => void
+    const firstHandshakeGate = new Promise<void>((r) => { resolveFirstHandshake = r })
+    let notifyFirstEntered!: () => void
+    const firstEntered = new Promise<void>((r) => { notifyFirstEntered = r })
+    let notifySecondEntered!: () => void
+    const secondEntered = new Promise<void>((r) => { notifySecondEntered = r })
+
+    const controllers: ReadableStreamDefaultController<Uint8Array>[] = []
+
+    const fakeFetch = vi.fn(async (url: string | URL | Request) => {
+      const u = String(url)
+      if (u.includes('/alice/user/launch')) {
+        return new Response(JSON.stringify({ data: { config: {} } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      completionCalls += 1
+      const callIndex = completionCalls
+      activeHandshakes += 1
+      maxConcurrentHandshakes = Math.max(maxConcurrentHandshakes, activeHandshakes)
+      try {
+        if (callIndex === 1) {
+          notifyFirstEntered()
+          await firstHandshakeGate
+        } else if (callIndex === 2) {
+          notifySecondEntered()
+        }
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controllers.push(controller)
+          },
+        })
+        return new Response(stream, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        })
+      } finally {
+        activeHandshakes -= 1
+      }
+    }) as unknown as typeof fetch
+
+    const queuedClient = new DoubaoUpstreamClient({ fetchImpl: fakeFetch })
+    const cred = desktopCredential()
+
+    const p1 = collect(queuedClient.chatStream(cred, { messages: [{ role: 'user', content: 'first' }] }))
+    const p2 = collect(queuedClient.chatStream(cred, { messages: [{ role: 'user', content: 'second' }] }))
+
+    await firstEntered
+    await new Promise((r) => setTimeout(r, 20))
+    // Second request must still be waiting on the handshake lock while first handshake is pending.
+    expect(completionCalls).toBe(1)
+    expect(maxConcurrentHandshakes).toBe(1)
+
+    // Release first handshake headers; its stream stays open.
+    resolveFirstHandshake()
+    await secondEntered
+    expect(completionCalls).toBe(2)
+    expect(maxConcurrentHandshakes).toBe(1)
+
+    // Stream 2 can finish completely while Stream 1 is still open (proving read phase is concurrent).
+    controllers[1].enqueue(encoder.encode(
+      frame('STREAM_MSG_NOTIFY', { content: { content_block: [{ block_type: 10000, text_block: { text: 'ans-2' } }] } }) +
+      frame('SSE_REPLY_END', { end_type: 3 }),
+    ))
+    controllers[1].close()
+    const events2 = await p2
+    expect(events2.find((e) => e.type === 'text')?.text).toBe('ans-2')
+
+    // Now finish Stream 1.
+    controllers[0].enqueue(encoder.encode(
+      frame('STREAM_MSG_NOTIFY', { content: { content_block: [{ block_type: 10000, text_block: { text: 'ans-1' } }] } }) +
+      frame('SSE_REPLY_END', { end_type: 3 }),
+    ))
+    controllers[0].close()
+    const events1 = await p1
+    expect(events1.find((e) => e.type === 'text')?.text).toBe('ans-1')
+  })
+
+  it('does not wedge the per-account handshake queue when an earlier request fails', async () => {
+    let completionCalls = 0
+    const fakeFetch = vi.fn(async (url: string | URL | Request) => {
+      const u = String(url)
+      if (u.includes('/alice/user/launch')) {
+        return new Response(JSON.stringify({ data: { config: {} } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      completionCalls += 1
+      if (completionCalls === 1) {
+        throw new Error('simulated handshake failure')
+      }
+      return new Response(
+        frame('STREAM_MSG_NOTIFY', { content: { content_block: [{ block_type: 10000, text_block: { text: 'recovered' } }] } }) +
+        frame('SSE_REPLY_END', { end_type: 3 }),
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      )
+    }) as unknown as typeof fetch
+
+    const queuedClient = new DoubaoUpstreamClient({ fetchImpl: fakeFetch })
+    const cred = desktopCredential()
+
+    const [firstEvents, secondEvents] = await Promise.all([
+      collect(queuedClient.chatStream(cred, { messages: [{ role: 'user', content: 'fail' }] })),
+      collect(queuedClient.chatStream(cred, { messages: [{ role: 'user', content: 'succeed' }] })),
+    ])
+    expect(firstEvents.some((e) => e.type === 'error')).toBe(true)
+    expect(secondEvents.find((e) => e.type === 'text')?.text).toBe('recovered')
+  })
+})

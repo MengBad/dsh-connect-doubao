@@ -200,4 +200,62 @@ describe('AccountPoolStore', () => {
       await rm(dir, { recursive: true, force: true })
     }
   })
+
+  it('clears cooldown for one account and persists the change', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'doubao-pool-clear-one-'))
+    try {
+      const store = new AccountPoolStore({ path: join(dir, 'pool.json') })
+      const cooled: DoubaoPoolProbeRecord = {
+        accountId: 'id-a', modelId: 'm', usable: false, status: 200, checkedAtMs: 10, cooldownUntilMs: 999_999,
+      }
+      const healthy: DoubaoPoolProbeRecord = {
+        accountId: 'id-b', modelId: 'm', usable: true, status: 200, checkedAtMs: 20,
+      }
+      await store.mergeProbe(cooled)
+      await store.mergeProbe(healthy)
+
+      expect(await store.clearCooldown('id-a')).toBe(1)
+      const fresh = new AccountPoolStore({ path: join(dir, 'pool.json') })
+      const probes = await fresh.readAll()
+      expect(probes['id-a'].cooldownUntilMs).toBeUndefined()
+      expect('cooldownUntilMs' in probes['id-a']).toBe(false)
+      expect(probes['id-b']).toEqual(healthy)
+      expect(await store.clearCooldown('id-a')).toBe(0)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('clears cooldown across all accounts and reports the cleared count', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'doubao-pool-clear-all-'))
+    try {
+      const path = join(dir, 'pool.json')
+      const store = new AccountPoolStore({ path })
+      await store.writeAll({
+        'id-a': {
+          accountId: 'id-a', modelId: 'm', usable: false, status: 200,
+          checkedAtMs: 1, cooldownUntilMs: 12_345,
+        },
+        'id-b': {
+          accountId: 'id-b', modelId: 'm', usable: false, status: 429,
+          checkedAtMs: 2, cooldownUntilMs: 67_890,
+        },
+        'id-c': {
+          accountId: 'id-c', modelId: 'm', usable: true, status: 200, checkedAtMs: 3,
+        },
+      })
+
+      expect(await store.clearCooldown()).toBe(2)
+      const fresh = new AccountPoolStore({ path })
+      const probes = await fresh.readAll()
+      for (const probe of Object.values(probes)) {
+        expect(probe.cooldownUntilMs).toBeUndefined()
+        expect('cooldownUntilMs' in probe).toBe(false)
+      }
+      expect(Object.keys(probes).sort()).toEqual(['id-a', 'id-b', 'id-c'])
+      expect(await store.clearCooldown()).toBe(0)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
 })

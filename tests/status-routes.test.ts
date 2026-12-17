@@ -290,6 +290,38 @@ describe('registerDoubaoStatusRoutes', () => {
     expect(pool).toHaveBeenLastCalledWith('activate', body)
   })
 
+  it('POST /pool?action=clear-cooldown enforces write guard, forwards to clearCooldown, and returns 503 when unavailable', async () => {
+    const h = harness()
+    const clearCooldown = vi.fn(async () => ({ ok: true, cleared: 2 }))
+    registerDoubaoStatusRoutes(h.ctx, { ...fullDeps(), clearCooldown })
+    expect(h.entries).toHaveLength(14)
+    const route = h.entries.find((e) => e.path === DOUBAO_POOL_PATH)!
+
+    const denied = res()
+    await route.handler(postReq(`${DOUBAO_POOL_PATH}?action=clear-cooldown`, {}), denied.value)
+    expect(denied.state.status).toBe(403)
+    expect(clearCooldown).not.toHaveBeenCalled()
+
+    const okAll = res()
+    await route.handler(postReq(`${DOUBAO_POOL_PATH}?action=clear-cooldown`, {}, { [DOUBAO_WRITE_HEADER]: '1' }), okAll.value)
+    expect(okAll.state.status).toBe(200)
+    expect(okAll.state.body).toEqual({ ok: true, cleared: 2 })
+    expect(clearCooldown).toHaveBeenCalledWith(undefined)
+
+    const okOne = res()
+    await route.handler(postReq(`${DOUBAO_POOL_PATH}?action=clear-cooldown`, { accountId: 'acct-1' }, { [DOUBAO_WRITE_HEADER]: '1' }), okOne.value)
+    expect(okOne.state.status).toBe(200)
+    expect(clearCooldown).toHaveBeenLastCalledWith('acct-1')
+
+    const h2 = harness()
+    registerDoubaoStatusRoutes(h2.ctx, fullDeps())
+    const route2 = h2.entries.find((e) => e.path === DOUBAO_POOL_PATH)!
+    const unavailableRes = res()
+    await route2.handler(postReq(`${DOUBAO_POOL_PATH}?action=clear-cooldown`, {}, { [DOUBAO_WRITE_HEADER]: '1' }), unavailableRes.value)
+    expect(unavailableRes.state.status).toBe(503)
+    expect(unavailableRes.state.body).toEqual({ ok: false, error: 'clear-cooldown unavailable' })
+  })
+
   it('accepts loginId and model selection from query or body', async () => {
     const h = harness()
     const echo = async (body: Record<string, unknown>) => body

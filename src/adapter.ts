@@ -75,6 +75,30 @@ export function doubaoDisplayName(info: DoubaoModelInfo): string {
   return info.creditMultiplier === undefined ? info.name : `${info.name} · x${info.creditMultiplier.toFixed(2)}`
 }
 
+/** Badge rendered next to a model in the host model selector. */
+export interface DoubaoModelBadge {
+  text: string | { en: string; zh: string }
+  tone: 'free' | 'promo'
+}
+
+/** Resolve a selector badge for free or promotional models. */
+export function resolveDoubaoModelBadge(info: DoubaoModelInfo): DoubaoModelBadge | undefined {
+  const rateLabel = info.rateLabel?.trim() ?? ''
+  if (info.creditMultiplier === 0 || rateLabel.includes('免费')) {
+    return {
+      text: { zh: rateLabel || '免费', en: 'Free' },
+      tone: 'free',
+    }
+  }
+  if (rateLabel.includes('限时') || rateLabel.includes('优惠') || rateLabel.includes('新上线')) {
+    return {
+      text: { zh: rateLabel, en: rateLabel },
+      tone: 'promo',
+    }
+  }
+  return undefined
+}
+
 /** Map only the thinking levels the model actually advertises. */
 export function doubaoThinkingLevelMap(info: DoubaoModelInfo): Record<string, string | null> | undefined {
   const supported = info.reasoning?.supportedEfforts?.filter((effort) => THINKING_LEVELS.includes(effort))
@@ -437,6 +461,7 @@ export interface DoubaoAdapterHandle {
   adapter: AnyRecord
   invalidate(): void
   listModels(): AnyRecord[]
+  resolveModelBadge(modelId: string): DoubaoModelBadge | undefined
 }
 
 /**
@@ -497,13 +522,20 @@ export function createDoubaoAdapter(deps: DoubaoAdapterDeps): DoubaoAdapterHandl
 
   let profiles = new Map<string, AnyRecord>([[providerId, profileFor(providerId)]])
 
+  const resolveModelBadge = (modelId: string): DoubaoModelBadge | undefined => {
+    const found = catalog.current().find((info) => info.id === modelId)
+    return found === undefined ? undefined : resolveDoubaoModelBadge(found)
+  }
+
   return {
     adapter: new runtime.PiAiAdapter({
       profiles: () => profiles,
       auth: INERT_AUTH,
       resolveApiKey: async () => shim.token(),
+      resolveModelBadge,
     }),
     invalidate: () => { profiles = new Map([[providerId, profileFor(providerId)]]) },
     listModels: buildModels,
+    resolveModelBadge,
   }
 }

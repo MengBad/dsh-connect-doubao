@@ -346,6 +346,8 @@ export interface DoubaoStatusDeps {
   tps?: (body: Record<string, unknown>) => Promise<unknown>
   /** GET state; POST test/remove/activate. */
   pool?: (action: string, body: Record<string, unknown>) => Promise<unknown>
+  /** Optional cooldown clearer for `POST /pool?action=clear-cooldown`. */
+  clearCooldown?: (accountId?: string) => Promise<{ ok: boolean; cleared: number }>
   /** Read current settings for `__save` GET. */
   readSettings?: () => Promise<unknown> | unknown
   /** Write one allow-listed field for `__save` POST. */
@@ -542,6 +544,17 @@ export function registerDoubaoStatusRoutes(ctx: DoubaoStatusContext, deps: Douba
       return json(res, 200, await (deps.pool?.('state', {}) ?? unavailable('pool')))
     }
     const action = queryParam(req.url ?? '', 'action') ?? 'test'
+    if (action === 'clear-cooldown') {
+      const body = await postBody(req)
+      const accountId = typeof body.accountId === 'string' && body.accountId.trim() !== ''
+        ? body.accountId.trim()
+        : undefined
+      if (deps.clearCooldown === undefined) {
+        return json(res, 503, { ok: false, error: 'clear-cooldown unavailable' })
+      }
+      const result = await deps.clearCooldown(accountId)
+      return json(res, 200, { ok: result.ok ?? true, cleared: result.cleared })
+    }
     if (!['test', 'remove', 'activate'].includes(action)) return json(res, 400, { error: 'invalid pool action' })
     const body = await postBody(req)
     if (action !== 'test' && (typeof body.accountId !== 'string' || !body.accountId.trim())) return json(res, 400, { error: 'accountId required' })

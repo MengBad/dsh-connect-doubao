@@ -424,6 +424,9 @@ function frame(payload: unknown): string {
   return `data: ${JSON.stringify(payload)}\n\n`
 }
 
+/** Cap on the trailing streamed content kept for post-body tool-call recovery. */
+const STREAMED_TAIL_LIMIT = 64 * 1024
+
 /** Parse one upstream SSE data line into a chunk object. */
 function parseSseData(line: string): Record<string, unknown> | undefined {
   const trimmed = line.trim()
@@ -518,6 +521,8 @@ export class DoubaoSseWriter {
   private pending = ''
   /** State machine for content streaming vs. tool-JSON buffering. */
   private decided: 'pending' | 'stream' | 'buffer' | 'tool' = 'pending'
+  /** Bounded tail of content already streamed, scanned again at finish() for trailing tool calls. */
+  private streamedTail = ''
 
   constructor(options: {
     res: ServerResponse
@@ -666,6 +671,7 @@ export class DoubaoSseWriter {
     if (this.decided === 'stream') {
       this.emit(makeChunk(this.id, this.model, { content }))
       this.wroteContent = true
+      this.appendStreamedTail(content)
       return
     }
     // Still deciding: inspect the first non-whitespace character.
@@ -683,7 +689,29 @@ export class DoubaoSseWriter {
     this.decided = 'stream'
     this.emit(makeChunk(this.id, this.model, { content: this.pending }))
     this.wroteContent = true
+    this.appendStreamedTail(this.pending)
     this.pending = ''
+  }
+
+  /** Keep only the most recent STREAMED_TAIL_LIMIT chars of streamed content. */
+  private appendStreamedTail(content: string): void {
+    if (!this.toolsEnabled || content === '') return
+    this.streamedTail += content
+    if (this.streamedTail.length > STREAMED_TAIL_LIMIT) {
+      this.streamedTail = this.streamedTail.slice(-STREAMED_TAIL_LIMIT)
+    }
+  }
+
+  /** Recover a tool-call block that arrived after prose already streamed. */
+  private recoverStreamedTail(): void {
+    if (this.sawToolCalls || !this.toolsEnabled || this.streamedTail === '') return
+    const recovered = extractToolResponseFromText(this.streamedTail, this.allowedToolNames)
+    if (recovered.toolCalls.length === 0) return
+    const indexed = recovered.toolCalls.map((call, index) => ({ index, ...call }))
+    this.sawToolCalls = true
+    this.finishReason = 'tool_calls'
+    this.emit(makeChunk(this.id, this.model, { tool_calls: indexed }))
+    this.wroteContent = true
   }
 
   private flushPending(): void {
@@ -741,6 +769,7 @@ export class DoubaoSseWriter {
   finish(): void {
     this.flushPending()
     if (this.structured) this.flushToolCalls()
+    this.recoverStreamedTail()
     if (this.toolChoiceRequired && !this.sawToolCalls && this.toolRequiredMissing) {
       this.finishReason = 'tool_calls'
     }

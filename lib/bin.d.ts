@@ -15,6 +15,8 @@
 declare const JSON_SCHEMA_VERSION = 1;
 /** Directory this plugin owns. `logout` never deletes anything outside it. */
 declare const DOUBAO_VAULT_DIRNAME = ".doubao-vault";
+/** Directory where redacted diagnostics are stored. */
+declare const DOUBAO_DIAGNOSTICS_DIRNAME = ".doubao-diagnostics";
 interface DoctorReport {
   schemaVersion: number;
   package: string;
@@ -47,17 +49,34 @@ interface LogoutReport {
   target: string;
   removed: string[];
 }
+interface DiagnosticFileEntry {
+  name: string;
+  mtimeMs: number;
+  size: number;
+}
+interface DiagnosticsReport {
+  schemaVersion: number;
+  package: string;
+  directory: string;
+  present: boolean;
+  entries: DiagnosticFileEntry[];
+  hints: string[];
+}
 /** All IO this CLI performs, injectable so tests need no real vault. */
 interface DoubaoBinDeps {
   vaultDir?: string;
+  diagnosticsDir?: string;
   doctor?: () => Promise<DoctorReport>;
   status?: () => Promise<StatusReport>;
   logout?: (confirm: boolean) => Promise<LogoutReport>;
+  diagnostics?: () => Promise<DiagnosticsReport>;
 }
 /** Route paths reported by `doctor` as configured on the Host. */
 declare const DOUBAO_ROUTE_PATHS: string[];
 /** Redact token-like strings from an unexpected diagnostic message. */
 declare function safeMessage(error: unknown): string;
+/** Read recent redacted diagnostic file metadata; never opens file contents. */
+declare function collectDiagnostics(directory: string): Promise<DiagnosticsReport>;
 /** Execute one boot-free command. Returns the process exit code. */
 declare function run(argv: string[], deps?: DoubaoBinDeps): Promise<number>;
 /**
@@ -65,4 +84,4 @@ declare function run(argv: string[], deps?: DoubaoBinDeps): Promise<number>;
  * informational forms are answered here; real commands go through `run`.
  */
 declare function main(argv?: string[]): string;
-export { DOUBAO_ROUTE_PATHS, DOUBAO_VAULT_DIRNAME, DoctorReport, DoubaoBinDeps, JSON_SCHEMA_VERSION, LogoutReport, StatusReport, main, run, safeMessage };
+export { DOUBAO_DIAGNOSTICS_DIRNAME, DOUBAO_ROUTE_PATHS, DOUBAO_VAULT_DIRNAME, DiagnosticFileEntry, DiagnosticsReport, DoctorReport, DoubaoBinDeps, JSON_SCHEMA_VERSION, LogoutReport, StatusReport, collectDiagnostics, main, run, safeMessage };

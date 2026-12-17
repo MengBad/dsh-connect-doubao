@@ -2,7 +2,7 @@
   "name": "dsh-connect-doubao",
   "displayName": "DSH Connect Doubao",
   "description": "把网页登录的 Doubao 模型接入 DeepSeek Harness：按上游目录读取模型与积分倍率，支持多账号与账号池自动换号，并提供积分概览与探针等只读路由。",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "author": "MengBad",
   "license": "MIT",
   "type": "module",

@@ -4,7 +4,15 @@
 
 ## [2.0.0] - 2026-12-16
 
-> 注：本条记录 v2.0.0 能力集；`package.json`、CLI `--version` 等版本元数据由发布流程统一更新（当前工作树仍为 1.0.0）。
+### 收口迭代（I1-A / I1-B / I2-A）
+
+- **识图 10052 块嵌套修复（I1-A）**：修正豆包上游 `10052` 识图内容块的嵌套结构，保证多模态消息与历史附件按上游期望编码。
+- **同账号建连串行队列（I1-A）**：同一账号的建连/握手改为串行队列并带最小间隔控制，避免并发连接触发风控与状态竞争。
+- **会话复用键纳入工具/系统摘要（I1-A）**：复用键额外纳入 `contextFingerprint`，把工具定义与系统提示摘要计入上下文指纹，避免工具/系统变更后误复用旧会话。
+- **正文后置工具调用回收（I1-B）**：`DoubaoSseWriter` 在已流式输出正文后保留 64 KiB 尾部缓存，`finish()` 再从尾部识别 JSON `tool_calls` 或 `<<<DSH_TOOL_CALL>>>` 标记并补发 `delta.tool_calls`，同时受 `allowedToolNames` 白名单约束。
+- **CLI 14 路由对齐 + `diagnostics` 子命令（I1-B）**：`doctor` 路由清单补齐 `/checkin/launch`、`/verify/open`、`/auth/cookie` 共 14 条；新增只读 `diagnostics` 子命令列出 `.doubao-diagnostics/` 文件名、修改时间、大小，不读取内容、不泄露凭据。
+- **模型选择器促销徽标（I2-A）**：模型选择器根据目录倍率/促销信息展示模型徽章（`DoubaoModelBadge` / `resolveDoubaoModelBadge`），补充中英文本地化。
+- **诊断 Tab 冷却倒计时与「清除冷却」按钮（I2-A）**：账号诊断区显示冷却倒计时，新增 `POST /pool?action=clear-cooldown` 与 `statusDeps.clearCooldown` 生产回调，按单账号或全量清除探针冷却并写回存储。
 
 ### Added
 

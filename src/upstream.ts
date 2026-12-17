@@ -1051,6 +1051,47 @@ export interface DoubaoUpstreamClientOptions {
   onSetCookies?: (accountId: string, cookies: string) => void
 }
 
+interface AccountHandshakeWaiter {
+  resolve: () => void
+  onAbort?: () => void
+}
+
+interface AccountHandshakeState {
+  busy: boolean
+  waiters: AccountHandshakeWaiter[]
+}
+
+function abortErrorOf(signal: AbortSignal): Error {
+  const reason = signal.reason
+  if (reason instanceof Error) return reason
+  if (typeof reason === 'string' && reason !== '') return new Error(reason)
+  return new Error('请求已取消')
+}
+
+function minHandshakeGapMs(): number {
+  const raw = process.env.DOUBAO_MIN_GAP_MS
+  if (raw === undefined || raw.trim() === '') return 0
+  const value = Number(raw)
+  return Number.isFinite(value) && value > 0 ? value : 0
+}
+
+function delayWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve()
+  if (signal?.aborted) return Promise.reject(abortErrorOf(signal))
+  return new Promise((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout>
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      reject(abortErrorOf(signal!))
+    }
+    timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 export class DoubaoUpstreamClient {
   private readonly fetchImpl: typeof fetch
   private readonly onSetCookies?: (accountId: string, cookies: string) => void
@@ -1060,10 +1101,64 @@ export class DoubaoUpstreamClient {
     at: number
     inflight?: Promise<DoubaoLaunchContext>
   }>()
+  /** Per-account serial queue for connect + response headers. */
+  private readonly handshakeStates = new Map<string, AccountHandshakeState>()
+  /** Last `/chat/completion` connect start per account (for DOUBAO_MIN_GAP_MS). */
+  private readonly lastChatConnectAt = new Map<string, number>()
 
   constructor(options: DoubaoUpstreamClientOptions = {}) {
     this.fetchImpl = options.fetchImpl ?? ((...args) => globalThis.fetch(...args))
     this.onSetCookies = options.onSetCookies
+  }
+
+  private acquireAccountHandshake(accountId: string, signal?: AbortSignal): Promise<() => void> {
+    if (signal?.aborted) return Promise.reject(abortErrorOf(signal))
+    let state = this.handshakeStates.get(accountId)
+    if (!state) {
+      state = { busy: true, waiters: [] }
+      this.handshakeStates.set(accountId, state)
+      return Promise.resolve(() => this.releaseAccountHandshake(accountId, state!))
+    }
+    return new Promise<() => void>((resolve, reject) => {
+      const stateRef = state!
+      if (signal?.aborted) {
+        reject(abortErrorOf(signal))
+        return
+      }
+      const waiter: AccountHandshakeWaiter = {
+        resolve: () => {
+          if (waiter.onAbort) signal?.removeEventListener('abort', waiter.onAbort)
+          resolve(() => this.releaseAccountHandshake(accountId, stateRef))
+        },
+      }
+      const onAbort = (): void => {
+        const index = stateRef.waiters.indexOf(waiter)
+        if (index >= 0) stateRef.waiters.splice(index, 1)
+        reject(abortErrorOf(signal!))
+      }
+      waiter.onAbort = onAbort
+      stateRef.waiters.push(waiter)
+      signal?.addEventListener('abort', onAbort, { once: true })
+    })
+  }
+
+  private releaseAccountHandshake(accountId: string, state: AccountHandshakeState): void {
+    const next = state.waiters.shift()
+    if (next) {
+      next.resolve()
+      return
+    }
+    state.busy = false
+    if (this.handshakeStates.get(accountId) === state) this.handshakeStates.delete(accountId)
+  }
+
+  private async waitForHandshakeGap(accountId: string, signal?: AbortSignal): Promise<void> {
+    const gap = minHandshakeGapMs()
+    if (gap <= 0) return
+    const last = this.lastChatConnectAt.get(accountId)
+    if (last === undefined) return
+    const wait = last + gap - Date.now()
+    if (wait > 0) await delayWithAbort(wait, signal)
   }
 
   /**
@@ -1294,32 +1389,39 @@ export class DoubaoUpstreamClient {
       return parts.join('\n\n')
     }
     const assemble = (current: NormalizedDoubaoMessage[]): Record<string, unknown> => {
-      const contentBlock: Record<string, unknown>[] = [
-        {
-          block_type: 10000,
+      const rawText = unifiedText(current, normalized.system)
+      const text = hasAttachments && rawText.trim() === ''
+        ? '请看这张图片并说明内容。'
+        : rawText
+      const contentBlock: Record<string, unknown>[] = []
+      // 10052 must precede 10000 and nest attachments under `content`,
+      // otherwise Doubao treats uploaded images as blank.
+      if (hasAttachments) {
+        contentBlock.push({
+          block_type: 10052,
           block_id: randomUUID(),
           content: {
-            text_block: { text: unifiedText(current, normalized.system), icon_url: '', icon_url_dark: '', summary: '' },
+            attachment_block: { attachments },
             pc_event_block: '',
           },
           parent_id: '',
           meta_info: [],
           extra_info: {},
           append_fields: [],
-        },
-      ]
-      // The 10052 attachment block rides in the SAME single message.
-      if (hasAttachments) {
-        contentBlock.push({
-          block_type: 10052,
-          block_id: randomUUID(),
-          attachment_block: { attachments },
-          parent_id: '',
-          meta_info: [],
-          extra_info: {},
-          append_fields: [],
         })
       }
+      contentBlock.push({
+        block_type: 10000,
+        block_id: randomUUID(),
+        content: {
+          text_block: { text, icon_url: '', icon_url_dark: '', summary: '' },
+          pc_event_block: '',
+        },
+        parent_id: '',
+        meta_info: [],
+        extra_info: {},
+        append_fields: [],
+      })
       const messages = [{
         local_message_id: randomUUID(),
         content_block: contentBlock,
@@ -1461,34 +1563,47 @@ export class DoubaoUpstreamClient {
     request: DoubaoChatRequest,
     signal?: AbortSignal,
   ): AsyncGenerator<DoubaoStreamEvent> {
-    // Best-effort launch handshake supplies the REAL device triple for web
-    // accounts (which only carry s_v_web_id/ttwid). Never blocks the stream.
-    const launchCtx = await this.ensureLaunchContext(credential, signal)
-    const identity = buildRequestIdentity(credential, launchCtx)
-    const url = `${CHAT_ENDPOINT}${buildQueryUrl(identity)}`
     const controller = new AbortController()
     const onAbort = (): void => controller.abort(signal?.reason)
-    if (signal?.aborted) controller.abort(signal.reason)
-    else signal?.addEventListener('abort', onAbort, { once: true })
-
-    // Deadline #1: connection + response headers. Cleared the moment headers
-    // arrive; a stalled handshake therefore fails in 60s rather than hanging.
-    const connectTimer = setTimeout(
-      () => controller.abort(new Error(`连接上游超时（${DOUBAO_CONNECT_TIMEOUT_MS}ms）`)),
-      DOUBAO_CONNECT_TIMEOUT_MS,
-    )
-
+    let connectTimer: ReturnType<typeof setTimeout> | undefined
+    let releaseHandshake: (() => void) | undefined
+    const releaseSlot = (): void => {
+      const release = releaseHandshake
+      releaseHandshake = undefined
+      release?.()
+    }
     let response: Response
     try {
+      // Serialize connect + response headers per account so concurrent calls
+      // cannot trip 710022004; release before any response body is read so
+      // long streams never block later turns for the same account.
+      releaseHandshake = await this.acquireAccountHandshake(credential.accountId, signal)
+      // Best-effort launch handshake supplies the REAL device triple for web
+      // accounts (which only carry s_v_web_id/ttwid). Never blocks the stream.
+      const launchCtx = await this.ensureLaunchContext(credential, signal)
+      const identity = buildRequestIdentity(credential, launchCtx)
+      const url = `${CHAT_ENDPOINT}${buildQueryUrl(identity)}`
+      const body = JSON.stringify(this.buildChatBody(request, launchCtx))
+      await this.waitForHandshakeGap(credential.accountId, signal)
+      if (signal?.aborted) throw abortErrorOf(signal)
+      if (signal) signal.addEventListener('abort', onAbort, { once: true })
+      // Deadline #1: connection + response headers. Cleared the moment headers
+      // arrive; a stalled handshake therefore fails in 60s rather than hanging.
+      connectTimer = setTimeout(
+        () => controller.abort(new Error(`连接上游超时（${DOUBAO_CONNECT_TIMEOUT_MS}ms）`)),
+        DOUBAO_CONNECT_TIMEOUT_MS,
+      )
+      this.lastChatConnectAt.set(credential.accountId, Date.now())
       response = await this.fetchImpl(url, {
         method: 'POST',
         headers: this.headers(credential, identity),
-        body: JSON.stringify(this.buildChatBody(request, launchCtx)),
+        body,
         signal: controller.signal,
       })
     } catch (error) {
-      clearTimeout(connectTimer)
+      if (connectTimer !== undefined) clearTimeout(connectTimer)
       signal?.removeEventListener('abort', onAbort)
+      releaseSlot()
       // A locally-raised provider error (e.g. prompt_too_long 400) must keep
       // its exact code/status for the shim's failover and diagnostics.
       if (error instanceof DoubaoProviderError) {
@@ -1505,9 +1620,11 @@ export class DoubaoUpstreamClient {
       const message = redactSensitiveText(provider.message)
       yield { type: 'error', kind: providerKindOf(provider), code: provider.code, message, raw: provider }
       return
+    } finally {
+      releaseSlot()
     }
 
-    clearTimeout(connectTimer)
+    if (connectTimer !== undefined) clearTimeout(connectTimer)
     const setCookieHeader = readSetCookie(response.headers)
     if (setCookieHeader && this.onSetCookies) {
       this.onSetCookies(credential.accountId, setCookieHeader)
