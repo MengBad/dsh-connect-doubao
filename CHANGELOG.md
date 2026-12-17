@@ -1,6 +1,21 @@
 # Changelog
 
-本项目遵循语义化版本。以下记录 `dsh-connect-doubao` 从 v1.0.0 到 v2.0.0 的核心演进与踩坑修复。
+本项目遵循语义化版本。以下记录 `dsh-connect-doubao` 从 v1.0.0 到 v2.0.1 的核心演进与踩坑修复。
+
+## [2.0.1] - 2026-12-17
+
+### Fixed
+
+- **工具循环中途误复用导致模型编造完成**：带工具定义或工具结果上下文的请求不再触发增量会话复用，避免 `last_message_index` 与 `prefixCount` 错位导致 system prompt、工具定义和 `tool_result` 历史被切片丢失。
+- **会话复用轮次记录**：`ConversationRecord` 新增 `upstreamTurnCount`，复用请求的 `last_message_index` 按真实上游轮次（`upstreamTurnCount * 2`）计算，修复多轮复用索引漂移。
+- **工具 schema 预算分配**：工具提示词构建改为 full / compact / minimal / 仅名称 / 逗号兜底的多阶段渲染，确保末尾工具（如 `purge_status`）在高工具数量下不再被截断或丢弃。
+- **工具执行约束强化**：系统提示与上游消息尾部锚点明确要求本地真实调用工具、禁止伪造执行结果、收到【工具执行结果】后继续下一步，避免模型在中途停住或反问用户。
+- **上游请求参数**：带工具的请求默认 `agent_mode=2` 并关闭不必要的深度思考，尾部附带当前可用工具名目录。
+
+### Tests
+
+- 新增 `tests/conversation-reuse-wiring.test.ts`，覆盖工具上下文判定、复用索引与折叠消息系统规则保留。
+- 补充 `tests/integration.test.ts`、`tests/tool-recovery.test.ts`、`tests/upstream.test.ts` 回归用例。
 
 ## [2.0.0] - 2026-12-16
 

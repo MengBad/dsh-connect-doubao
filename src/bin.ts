@@ -157,7 +157,7 @@ function defaultDeps(vaultDir: string): Required<Pick<DoubaoBinDeps, 'doctor' | 
       return {
         schemaVersion: JSON_SCHEMA_VERSION,
         package: PLUGIN_ID,
-        version: '2.0.0',
+        version: '2.0.1',
         installed: true,
         vault: { path: vaultDir, present: vaultPresent },
         credentials: { complete: vaultPresent && accountCount > 0, count: accountCount },
@@ -363,7 +363,7 @@ export async function run(argv: string[], deps: DoubaoBinDeps = {}): Promise<num
  * informational forms are answered here; real commands go through `run`.
  */
 export function main(argv: string[] = []): string {
-  if (argv.includes('--version') || argv.includes('-v')) return '2.0.0'
+  if (argv.includes('--version') || argv.includes('-v')) return '2.0.1'
   if (argv.length === 0) return PLUGIN_ID
   return PLUGIN_ID
 }

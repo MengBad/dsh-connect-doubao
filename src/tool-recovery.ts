@@ -78,29 +78,82 @@ export function buildToolSystemPrompt(
 
   const header =
     '你在一次本地 Agent API 调用中扮演助手。下方所有工具均由调用方在用户本机真实执行——你可以直接调用工具读写本机文件、查日志、执行命令，绝对不要声称「无法访问用户本机磁盘/文件」。\n' +
+    '所有本地文件读写、命令执行与插件检查必须通过调用下方工具完成，禁止尝试云端沙箱、禁止编造执行结果；工具返回的结果就是唯一事实来源。\n' +
     '需要调用工具时，只输出一个完整 JSON 对象（不加 Markdown 围栏、不加前后解释）：\n' +
     '{"content":"","tool_calls":[{"name":"<tool_name>","arguments":{...}}]}\n' +
     `（也兼容 ${TOOL_CALL_OPEN}{"name":"<tool_name>","arguments":{...}}${TOOL_CALL_CLOSE} 块格式。）\n` +
-    `工具名与参数必须严格匹配下方定义；只能提出调用，不要编造执行结果。${parallelNote}${choiceNote}\n` +
+    `工具名与参数必须严格匹配下方定义。多步续跑：收到【工具执行结果】后，如果任务尚未完成（例如结果含 nextOffset、未找到目标项、或仅完成第一步），请直接继续输出下一个 tool_calls JSON 推进下一步，不要中途停下来反问用户。${parallelNote}${choiceNote}\n` +
     'Available tools:\n'
 
-  const sections: string[] = []
-  let budget = TOOL_PROMPT_BUDGET - header.length
+  // Two-phase rendering. NEVER break mid-loop: a late tool (e.g. purge_status)
+  // must always appear. Phase 1 renders a compact one-liner for EVERY usable
+  // tool; phase 2 upgrades leading non-MCP tools back to full schema while the
+  // remaining budget allows. If even compact entries overflow, fall back to a
+  // minimal `<name>(arg1,arg2)` form — still one line per tool, no tool dropped.
+  interface ToolRender { name: string; full: string; compact: string; minimal: string; isMcp: boolean }
+  const renders: ToolRender[] = []
   for (const tool of usable) {
     const name = toolName(tool)
     if (!name) continue
-    const description = toolDescription(tool)
+    const rawDescription = toolDescription(tool) || '(no description)'
+    const shortDescription = rawDescription.length > 60 ? `${rawDescription.slice(0, 60)}…` : rawDescription
     const params = toolParameters(tool)
-    const full = `- ${name}: ${description || '(no description)'}\n  parameters: ${JSON.stringify(params ?? {})}\n`
-    const compact = `- ${name}: ${description || '(no description)'}\n  arguments: ${compactParamNames(params)}\n`
-    const rendered = isMcpTool(name) || full.length > budget ? compact : full
-    const chosen = rendered.length > budget ? compact.slice(0, Math.max(0, budget)) : rendered
-    if (chosen.length <= 0) break
-    sections.push(chosen)
-    budget -= chosen.length
-    if (budget <= 0) break
+    const argNames = compactParamNames(params).replace(/^\[|\]$/g, '')
+    const full = `- ${name}: ${rawDescription}\n  parameters: ${JSON.stringify(params ?? {})}\n`
+    const compact = `- ${name}: ${shortDescription}\n  arguments: [${argNames}]\n`
+    const minimal = `- ${name}(${argNames}): ${shortDescription}\n`
+    renders.push({ name, full, compact, minimal, isMcp: isMcpTool(name) })
   }
-  return header + sections.join('')
+
+  const budget = TOOL_PROMPT_BUDGET - header.length
+  const joined = (entries: string[]): string => entries.join('')
+
+  // Phase 1a: prefer full schema for non-MCP / compact for MCP, but ONLY when
+  // the entire set fits. Otherwise degrade uniformly so no late tool is lost.
+  const preferred = renders.map((r) => (r.isMcp ? r.compact : r.full))
+  if (joined(preferred).length <= budget) return header + joined(preferred)
+
+  const compacts = renders.map((r) => r.compact)
+  const base = joined(compacts).length <= budget
+    ? compacts.slice()
+    : renders.map((r) => r.minimal)
+  // As a last resort (extreme tool counts), drop descriptions entirely but keep
+  // every name+args line so the tool is still discoverable/callable.
+  if (joined(base).length > budget) {
+    // Cap the argument list per line so EVERY tool fits. Never slice the whole
+    // joined string — that silently drops the last tools (e.g. purge_status).
+    const namesOnly = renders.map((r) => {
+      const args = compactParamNamesArg(r.minimal)
+      const parts = args === '' ? [] : args.split(',').map((s) => s.trim()).filter(Boolean)
+      const shown = parts.slice(0, 6).join(',')
+      const tail = parts.length > 6 ? `,+${parts.length - 6}` : ''
+      return `- ${r.name}${shown !== '' ? `(${shown}${tail})` : ''}\n`
+    })
+    const text = joined(namesOnly)
+    if (text.length <= budget) return header + text
+    // Even names-only overflowed (pathological tool count): keep every NAME in
+    // one comma-separated list rather than truncating any tool away.
+    return header + renders.map((r) => r.name).join(', ')
+  }
+
+  // Phase 2: spend leftover budget upgrading leading non-MCP tools to full.
+  let used = joined(base).length
+  const upgraded = base.slice()
+  for (let i = 0; i < renders.length && used < budget; i += 1) {
+    const r = renders[i]
+    if (r.isMcp) continue
+    const delta = r.full.length - upgraded[i].length
+    if (delta <= 0 || used + delta > budget) continue
+    upgraded[i] = r.full
+    used += delta
+  }
+  return header + joined(upgraded)
+}
+
+/** Extract the `(args)` portion from a minimal line, for the names-only fallback. */
+function compactParamNamesArg(minimal: string): string {
+  const match = /^\- [^(]+\(([^)]*)\)/.exec(minimal)
+  return match ? match[1] : ''
 }
 
 function compactParamNames(params: unknown): string {

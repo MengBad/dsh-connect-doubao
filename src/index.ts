@@ -109,6 +109,32 @@ export * from './web-search'
 export const name = PLUGIN_ID
 export const inject = ['llm', 'settings']
 
+/**
+ * Whether a request carries tool context that forbids incremental conversation
+ * reuse: with tools/tool results the FULL system prompt + history must be sent
+ * every turn, otherwise slicing at the last assistant drops the system section
+ * and tool_loop loses its instructions mid-run.
+ */
+export function hasToolCallContext(
+  tools: unknown,
+  messages: ReadonlyArray<{ role?: unknown; tool_calls?: unknown } | null | undefined>,
+): boolean {
+  if (Array.isArray(tools) && tools.length > 0) return true
+  return messages.some((m) => m?.role === 'tool'
+    || (Array.isArray(m?.tool_calls) && m.tool_calls.length > 0))
+}
+
+/**
+ * last_message_index for a reused upstream conversation, derived from the real
+ * number of completed upstream turns (each turn = one user + one assistant =
+ * 2 messages), never from the OpenAI-side settled prefixCount.
+ */
+export function reuseLastMessageIndex(record: { upstreamTurnCount?: number }): number {
+  // A reused record always has at least one completed upstream turn; each
+  // turn contributes one user + one assistant message.
+  return typeof record.upstreamTurnCount === 'number' ? record.upstreamTurnCount * 2 : 2
+}
+
 /** Minimal host context surface we consume; kept structural so tests can mock it. */
 interface CordisContext {
   llm?: {
@@ -438,7 +464,13 @@ export function apply(ctx: CordisContext, config: any): void {
         fingerprint,
         contextFingerprint,
       )
-      const reused = queryKeyHex !== 'empty'
+      // Tool-bearing conversations MUST carry the full system prompt, tool
+      // definitions and tool_result history on every turn. Incremental reuse
+      // slices them away (system lives before the last assistant) and miscounts
+      // last_message_index mid tool-loop. So skip reuse entirely when tools or
+      // tool messages are present; the 262K window carries everything instead.
+      const hasToolContext = hasToolCallContext(request.tools, request.messages)
+      const reused = !hasToolContext && queryKeyHex !== 'empty'
         ? await registry.get(queryKeyHex).catch(() => undefined)
         : undefined
       let localId = `local_${Date.now()}_${Math.random().toString(16).slice(2)}`
@@ -451,8 +483,9 @@ export function apply(ctx: CordisContext, config: any): void {
       if (reused) {
         reusedConversationId = reused.conversationId
         request.conversationId = reusedConversationId
-        // Position the new turn after the stored prefix on the upstream side.
-        request.lastMessageIndex = reused.prefixCount ?? 0
+        // Position the new turn by UPSTREAM turn count (each turn adds one user
+        // + one assistant message = 2), never by the OpenAI-side prefixCount.
+        request.lastMessageIndex = reuseLastMessageIndex(reused)
         // True delta: the upstream conversation already holds the settled
         // prefix, so resend ONLY the messages after the last assistant reply.
         let lastAssistantIndex = -1
@@ -485,6 +518,11 @@ export function apply(ctx: CordisContext, config: any): void {
             localConversationId: upstreamAckLocalId ?? localId,
             modelFingerprint: fingerprint,
             prefixCount: settleKey.prefixCount,
+            // Store completed upstream turns: a fresh conversation has one;
+            // each reuse adds one. last_message_index = count * 2 on next turn.
+            upstreamTurnCount: reused
+              ? (typeof reused.upstreamTurnCount === 'number' ? reused.upstreamTurnCount : 1) + 1
+              : 1,
             createdAtMs: Date.now(),
             updatedAtMs: Date.now(),
           }

@@ -499,7 +499,44 @@ describe('DoubaoUpstreamClient.buildChatBody — required fields, folding, trunc
     expect(flattened).toContain('【工具执行结果】')
     expect(flattened).toContain('[calc] 4')
     expect(flattened).toContain('<<<DSH_TOOL_CALL>>>')
-    // Tools force agent_mode 2 so Doubao follows the text protocol.
+    // A/B verified: agent_mode 2 is the channel that actually emits tool_calls
+    // JSON; agent_mode 1 degrades Doubao into a plain web-chat persona.
+    expect(body.option.agent_mode).toBe(2)
+    expect(body.ext.agent_mode).toBe('2')
+    expect(body.option.need_deep_think).toBe(0)
+    expect(flattened).toContain('nextOffset')
+    expect(flattened).toContain('不要中途停下来反问用户')
+  })
+
+  it('pins a full tool-name catalogue at the end of the last user message', () => {
+    const tools = [
+      { type: 'function', function: { name: 'read_file', description: 'read' } },
+      { type: 'function', function: { name: 'write_file', description: 'write' } },
+      { type: 'function', name: 'purge_status', description: 'late tool' },
+    ]
+    const body = client.buildChatBody({
+      messages: [
+        { role: 'system', content: 'rules' },
+        { role: 'user', content: 'do the task' },
+      ],
+      tools,
+    }) as Record<string, any>
+    const text = textOf(0, body)
+    const anchorAt = text.lastIndexOf('[提示：')
+    const catalogueAt = text.lastIndexOf('当前可用工具名：')
+    expect(anchorAt).toBeGreaterThan(-1)
+    expect(catalogueAt).toBeGreaterThan(anchorAt)
+    expect(text).toContain('[read_file, write_file, purge_status]')
+    // The catalogue sits at the very tail, right before the closing bracket.
+    expect(text.slice(catalogueAt)).toContain('purge_status]')
+  })
+
+  it('honors an explicit agentMode: 2 override even with tools', () => {
+    const body = client.buildChatBody({
+      messages: [{ role: 'user', content: 'hi' }],
+      tools: [{ type: 'function', function: { name: 'calc', description: 'math' } }],
+      agentMode: 2,
+    }) as Record<string, any>
     expect(body.option.agent_mode).toBe(2)
     expect(body.ext.agent_mode).toBe('2')
   })

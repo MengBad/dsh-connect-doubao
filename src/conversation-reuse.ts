@@ -33,6 +33,8 @@ export interface ConversationRecord {
   localConversationId?: string
   modelFingerprint?: string
   prefixCount: number
+  /** Number of completed upstream turns; drives last_message_index on reuse. */
+  upstreamTurnCount?: number
   createdAtMs: number
   updatedAtMs: number
   [extra: string]: unknown

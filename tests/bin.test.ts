@@ -31,7 +31,7 @@ function capture(): { out: string[]; err: string[]; restore: () => void } {
 const doctorReport = {
   schemaVersion: 1,
   package: 'dsh-connect-doubao',
-  version: '2.0.0',
+  version: '2.0.1',
   installed: true,
   vault: { path: '/vault', present: true },
   credentials: { complete: true, count: 2 },
@@ -67,7 +67,7 @@ describe('safeMessage', () => {
 
 describe('main compatibility shim', () => {
   it('still answers the version and plugin id', () => {
-    expect(main(['--version'])).toBe('2.0.0')
+    expect(main(['--version'])).toBe('2.0.1')
     expect(main([])).toBe('dsh-connect-doubao')
   })
 })

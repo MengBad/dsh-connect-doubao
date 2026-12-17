@@ -146,13 +146,13 @@ dsh plugin add github:MengBad/dsh-connect-doubao
 如需锁定到本次发布版本：
 
 ```powershell
-dsh plugin add github:MengBad/dsh-connect-doubao#v2.0.0
+dsh plugin add github:MengBad/dsh-connect-doubao#v2.0.1
 ```
 
-也可从 GitHub Releases 下载 `dsh-connect-doubao-2.0.0.tgz` 后本地安装：
+也可从 GitHub Releases 下载 `dsh-connect-doubao-2.0.1.tgz` 后本地安装：
 
 ```powershell
-dsh plugin add .\dsh-connect-doubao-2.0.0.tgz
+dsh plugin add .\dsh-connect-doubao-2.0.1.tgz
 ```
 
 装完后需**重启 DSH Desktop** 才生效。安装前请自行备份 profile 的 `package.json` 与 `cordis.patch.yml`；安装只写 desktop profile 的 `package.json`（`dependencies` + `dsh.profile.bundles`）。宿主运行期间可能自行回写 `cordis.patch.yml`（默认模型、记忆插件配置等），回滚时请只回退与 doubao 相关的差异，不要整文件覆盖。

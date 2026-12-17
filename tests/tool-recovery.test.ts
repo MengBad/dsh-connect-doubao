@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   TOOL_CALL_CLOSE,
   TOOL_CALL_OPEN,
+  TOOL_PROMPT_BUDGET,
   ToolRecoveryStream,
   buildToolSystemPrompt,
   extractToolCallsFromText,
@@ -49,6 +50,42 @@ describe('buildToolSystemPrompt', () => {
     expect(prompt).toContain('field_0')
     expect(prompt.length).toBeLessThan(80_000)
     expect(prompt).not.toContain('x'.repeat(500))
+  })
+
+  it('never drops a late tool under budget pressure (60 huge schemas + purge_status)', () => {
+    const tools: Array<Record<string, unknown>> = []
+    for (let i = 0; i < 60; i += 1) {
+      const properties: Record<string, unknown> = {}
+      for (let j = 0; j < 150; j++) properties[`field_${i}_${j}`] = { type: 'string', description: 'x'.repeat(400) }
+      tools.push({
+        type: 'function',
+        function: {
+          name: `bulk_tool_${i}`,
+          description: `Bulk tool ${i} with a fairly long description repeated to consume budget `.repeat(4),
+          parameters: { type: 'object', properties },
+        },
+      })
+    }
+    tools.push({
+      type: 'function',
+      function: { name: 'purge_status', description: 'Check purge status', parameters: { type: 'object', properties: { id: { type: 'string' } } } },
+    })
+    const prompt = buildToolSystemPrompt(tools)
+    expect(prompt.length).toBeLessThanOrEqual(TOOL_PROMPT_BUDGET)
+    expect(prompt).toContain('purge_status')
+    // Every tool survives, including the very last one.
+    for (const tool of tools) expect(prompt).toContain(String((tool.function as any).name))
+  })
+
+  it('states the local-runtime contract and multi-step continuation', () => {
+    const prompt = buildToolSystemPrompt([
+      { type: 'function', name: 'purge_status', description: 'status', parameters: {} },
+    ])
+    expect(prompt).toContain('用户本机真实执行')
+    expect(prompt).toContain('禁止尝试云端沙箱')
+    expect(prompt).toContain('禁止编造执行结果')
+    expect(prompt).toContain('nextOffset')
+    expect(prompt).toContain('不要中途停下来反问用户')
   })
 })
 

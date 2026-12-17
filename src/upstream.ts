@@ -1351,14 +1351,16 @@ export class DoubaoUpstreamClient {
     const hasTools = Array.isArray(request.tools) && request.tools.length > 0
     const attachments = Array.isArray(request.attachments) ? request.attachments : []
     const hasAttachments = attachments.length > 0
-    // With tools we force agent_mode 2 (Doubao then follows our text protocol
-    // instead of trying its own built-in computer tools); otherwise 1.
+    // A/B verified: agent_mode 2 (need_deep_think 0) is the channel that reliably
+    // emits our tool_calls JSON; agent_mode 1 degrades Doubao into a plain web
+    // chat persona that never calls tools. Only an explicit override changes it.
     const agentMode = request.agentMode ?? (hasTools ? 2 : 1)
     const convMode = DOUBAO_CONVERSATION_MODE[String(request.model?.conversationMode ?? '').toLowerCase()]
       ?? DOUBAO_CONVERSATION_MODE.office
     const modeId = String(request.model?.modeId ?? (convMode === DOUBAO_CONVERSATION_MODE.chat ? '1' : '3'))
     const effort = resolveDoubaoEffort(request.reasoningEffort, request.model)
-    const deepThink = agentMode === 1
+    // Keep the reasoning tier; an explicit deepThinking:false disables it.
+    const deepThink = request.deepThinking === false ? false : agentMode === 1
     const windowSize = request.model?.contextWindow ?? 128000
     const memoryProfile = windowSize >= 300000 ? '300k_230' : '256k'
     const agentTaskParam = JSON.stringify({ runtime_type: 2, agent_task_param: {}, project_id: '', server_do_compare: true })
@@ -1370,7 +1372,21 @@ export class DoubaoUpstreamClient {
       ...(request.parallelToolCalls !== undefined ? { parallelToolCalls: request.parallelToolCalls } : {}),
     })
     let items = normalized.items
-    const TOOL_ANCHOR = '\n\n[提示：如需调用本地工具，仅输出 {"content":"","tool_calls":[{"name":"...","arguments":{}}]} JSON，不要说无法访问本地文件]'
+    // Build a compact catalogue of every callable tool name and pin it to the
+    // anchor at the very end of the last user/tool message. Even when the
+    // system section sits tens of thousands of chars earlier, the model sees
+    // all names (including late ones such as purge_status) before its first
+    // generated token, so no tool is missed due to distance from the header.
+    const toolNames: string[] = []
+    if (Array.isArray(request.tools)) {
+      const seen = new Set<string>()
+      for (const tool of request.tools as Array<Record<string, unknown>>) {
+        const name = String((tool?.function as Record<string, unknown> | undefined)?.name ?? tool?.name ?? '').trim()
+        if (name !== '' && !seen.has(name)) { seen.add(name); toolNames.push(name) }
+      }
+    }
+    const toolNameList = toolNames.length > 0 ? `；当前可用工具名：[${toolNames.join(', ')}]` : ''
+    const TOOL_ANCHOR = `\n\n[提示：所有本地文件、命令与插件状态检查必须调用工具在用户本机执行，禁止口头让用户自己运行命令、禁止编造结果；如需调用工具，仅输出一个完整 JSON 对象 {"content":"","tool_calls":[{"name":"...","arguments":{}}]}；收到【工具执行结果】后若任务未完成（如含 nextOffset 分页或未定位目标），直接继续输出下一个 tool_calls JSON，不要中途反问用户${toolNameList}]`
     // Doubao processes ONLY messages[0]; fold system + full history + tool
     // anchor into one text block so no turn is silently ignored.
     const unifiedText = (current: NormalizedDoubaoMessage[], system: string): string => {

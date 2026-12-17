@@ -2,8 +2,10 @@ import { describe, expect, it, vi } from 'vitest'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { apply, name, inject, Config } from '../src/index'
 import { createDoubaoShim } from '../src/shim'
+import { DoubaoUpstreamClient, type DoubaoStreamEvent } from '../src/upstream'
 import { DoubaoCatalog } from '../src/catalog-sync'
 import { DoubaoCredentialStore } from '../src/auth'
+import type { DoubaoCredential } from '../src/types'
 import {
   DOUBAO_PROVIDER,
   DOUBAO_SAVE_PATH,
@@ -310,6 +312,138 @@ describe('loopback shim live endpoints (same factory apply() uses)', () => {
     } finally {
       await shim.close()
       await rm(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('bridgeClient conversation reuse wiring', () => {
+  const fakeCredential: DoubaoCredential = {
+    accountId: 'bridge-reuse-fixture',
+    uid: 'uid-bridge-reuse-fixture',
+    source: 'web',
+    cookies: {},
+    cookieHeader: '',
+    issuedAtMs: Date.now(),
+    provenance: 'test',
+  }
+
+  const setup = async () => {
+    const { mkdtemp, rm } = await import('node:fs/promises')
+    const { tmpdir } = await import('node:os')
+    const { join } = await import('node:path')
+    const dir = await mkdtemp(join(tmpdir(), 'doubao-bridge-reuse-'))
+    const previousHome = process.env.DSH_HOME
+    process.env.DSH_HOME = dir
+    const resolveSpy = vi.spyOn(DoubaoCredentialStore.prototype, 'resolve')
+      .mockResolvedValue(fakeCredential)
+    const seen: any[] = []
+    const chatSpy = vi.spyOn(DoubaoUpstreamClient.prototype, 'chatStream')
+      .mockImplementation(async function* (_credential: DoubaoCredential, request: any) {
+        seen.push(request)
+        const id = `conv-${seen.length}`
+        const events: DoubaoStreamEvent[] = [
+          { type: 'ack', conversationId: id },
+          { type: 'text', text: 'ok' },
+          { type: 'done', conversationId: id },
+        ]
+        for (const event of events) yield event
+      } as any)
+    const h = makeCtx()
+    apply(h.ctx, makeConfig())
+    const shim = (h.ctx as any).__doubaoShim
+    for (let i = 0; i < 200 && shim === undefined; i++) await tick()
+    await shim.ready
+    const post = async (payload: unknown) => {
+      const response = await fetch(`${shim.baseUrl()}/v1/chat/completions`, {
+        method: 'POST',
+        headers: {
+          Host: '127.0.0.1',
+          authorization: `Bearer ${shim.token()}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+      })
+      expect(response.status).toBe(200)
+      await response.text()
+    }
+    const close = async () => {
+      await shim.close()
+      chatSpy.mockRestore()
+      resolveSpy.mockRestore()
+      if (previousHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = previousHome
+      await rm(dir, { recursive: true, force: true })
+    }
+    return { seen, post, close }
+  }
+
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 50))
+
+  it('reuses a pure-chat conversation with an upstream turn-based lastMessageIndex', async () => {
+    const { seen, post, close } = await setup()
+    try {
+      const first = {
+        model: 'doubao-pro',
+        stream: true,
+        messages: [
+          { role: 'system', content: 'SYS_RULE: keep this' },
+          { role: 'user', content: 'first turn' },
+        ],
+      }
+      await post(first)
+      await settle()
+      await post({
+        ...first,
+        messages: [
+          ...first.messages,
+          { role: 'assistant', content: 'first reply' },
+          { role: 'user', content: 'second turn' },
+        ],
+      })
+      expect(seen).toHaveLength(2)
+      expect(seen[0].conversationId).toBeUndefined()
+      expect(seen[1].conversationId).toBe('conv-1')
+      expect(seen[1].lastMessageIndex).toBe(2)
+      expect(seen[1].messages.map((m: any) => m.content)).toEqual(['second turn'])
+    } finally {
+      await close()
+    }
+  })
+
+  it('skips incremental reuse for tool turns and keeps the full system prompt', async () => {
+    const { seen, post, close } = await setup()
+    try {
+      const tools = [{
+        type: 'function',
+        function: { name: 'read_file', description: 'read a local file', parameters: { type: 'object' } },
+      }]
+      const first = {
+        model: 'doubao-pro',
+        stream: true,
+        messages: [
+          { role: 'system', content: 'SYS_RULE: tools run locally' },
+          { role: 'user', content: 'read the log' },
+        ],
+        tools,
+      }
+      await post(first)
+      await settle()
+      await post({
+        ...first,
+        messages: [
+          ...first.messages,
+          { role: 'assistant', content: '', tool_calls: [{ function: { name: 'read_file', arguments: '{"path":"a.log"}' } }] },
+          { role: 'tool', content: 'log line 1', name: 'read_file' },
+          { role: 'user', content: 'continue' },
+        ],
+      })
+      expect(seen).toHaveLength(2)
+      expect(seen[1].conversationId).toBeUndefined()
+      expect(seen[1].messages).toHaveLength(5)
+      expect(seen[1].messages[0]).toMatchObject({ role: 'system', content: 'SYS_RULE: tools run locally' })
+      expect(seen[1].messages[3]).toMatchObject({ role: 'tool', content: 'log line 1' })
+    } finally {
+      await close()
     }
   })
 })
